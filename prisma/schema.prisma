@@ -61,18 +61,20 @@ model Role {
 }
 
 model User {
-  id        String     @id @default(uuid()) @db.Uuid
-  name      String
-  phone     String     @unique
-  password  String
-  roleId    String     @map("role_id") @db.Uuid
-  role      Role       @relation(fields: [roleId], references: [id], onDelete: Restrict)
-  status    UserStatus @default(ACTIVE)
-  provider  Provider?
-  jobs      Job[]
-  bookings  Booking[]
-  createdAt DateTime   @default(now()) @map("created_at")
-  updatedAt DateTime   @updatedAt @map("updated_at")
+  id           String        @id @default(uuid()) @db.Uuid
+  name         String
+  phone        String        @unique
+  password     String
+  roleId       String        @map("role_id") @db.Uuid
+  role         Role          @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  status       UserStatus    @default(ACTIVE)
+  provider     Provider?
+  jobs         Job[]
+  bookings     Booking[]
+  conversations Conversation[]
+  sentMessages Message[]
+  createdAt    DateTime      @default(now()) @map("created_at")
+  updatedAt    DateTime      @updatedAt @map("updated_at")
 
   @@map("users")
 }
@@ -87,6 +89,7 @@ model Provider {
   services    Service[]
   bids        Bid[]
   tokenWallet ProviderTokenWallet?
+  conversations Conversation[]
   createdAt   DateTime             @default(now()) @map("created_at")
   updatedAt   DateTime             @updatedAt @map("updated_at")
 
@@ -132,6 +135,20 @@ model ServiceArea {
   @@map("service_areas")
 }
 
+// City filter for the Karigar search. Seeded with the same 7
+// localities as service_areas; Saeed may rename or extend the list.
+model ServiceCity {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  nameRoman String   @default("") @map("name_roman")
+  slug      String   @unique
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("service_cities")
+}
+
 model Service {
   id            String          @id @default(uuid()) @db.Uuid
   providerId    String          @map("provider_id") @db.Uuid
@@ -163,19 +180,23 @@ model Service {
 
 // Direct service request from a seeker to a provider (no job post).
 model Booking {
-  id        String        @id @default(uuid()) @db.Uuid
-  seekerId  String        @map("seeker_id") @db.Uuid
-  seeker    User          @relation(fields: [seekerId], references: [id], onDelete: Cascade)
-  serviceId String        @map("service_id") @db.Uuid
-  service   Service       @relation(fields: [serviceId], references: [id], onDelete: Cascade)
-  address   String        @default("")
-  lat       Float         @default(0)
-  lng       Float         @default(0)
-  note      String        @default("")
-  neededAt  DateTime      @map("needed_at")
-  status    BookingStatus @default(PENDING)
-  createdAt DateTime      @default(now()) @map("created_at")
-  updatedAt DateTime      @updatedAt @map("updated_at")
+  id              String        @id @default(uuid()) @db.Uuid
+  seekerId        String        @map("seeker_id") @db.Uuid
+  seeker          User          @relation(fields: [seekerId], references: [id], onDelete: Cascade)
+  serviceId       String        @map("service_id") @db.Uuid
+  service         Service       @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  address         String        @default("")
+  lat             Float         @default(0)
+  lng             Float         @default(0)
+  note            String        @default("")
+  neededAt        DateTime      @map("needed_at")
+  status          BookingStatus @default(PENDING)
+  // True once the provider accepts (spending 1 token): both phone
+  // numbers are then shown, and messages for the booking are open.
+  contactUnlocked Boolean       @default(false) @map("contact_unlocked")
+  conversation    Conversation?
+  createdAt       DateTime      @default(now()) @map("created_at")
+  updatedAt       DateTime      @updatedAt @map("updated_at")
 
   @@map("bookings")
 }
@@ -194,6 +215,7 @@ model Job {
   status      JobStatus       @default(PENDING)
   requestedAt DateTime        @default(now()) @map("requested_at")
   bids        Bid[]
+  conversations Conversation[]
   createdAt   DateTime        @default(now()) @map("created_at")
   updatedAt   DateTime        @updatedAt @map("updated_at")
 
@@ -215,4 +237,39 @@ model Bid {
 
   @@unique([providerId, jobId])
   @@map("bids")
+}
+
+// One chat per booking, created when the provider accepts the booking
+// (spending 1 token). jobId is reserved for future job-linked chats;
+// no writer sets it yet.
+model Conversation {
+  id         String    @id @default(uuid()) @db.Uuid
+  bookingId  String    @unique @map("booking_id") @db.Uuid
+  booking    Booking   @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  jobId      String?   @map("job_id") @db.Uuid
+  job        Job?      @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  seekerId   String    @map("seeker_id") @db.Uuid
+  seeker     User      @relation(fields: [seekerId], references: [id], onDelete: Cascade)
+  providerId String    @map("provider_id") @db.Uuid
+  provider   Provider  @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  messages   Message[]
+  createdAt  DateTime  @default(now()) @map("created_at")
+  updatedAt  DateTime  @updatedAt @map("updated_at")
+
+  @@map("conversations")
+}
+
+model Message {
+  id             String       @id @default(uuid()) @db.Uuid
+  conversationId String       @map("conversation_id") @db.Uuid
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderId       String       @map("sender_id") @db.Uuid
+  sender         User         @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  body           String
+  isRead         Boolean      @default(false) @map("is_read")
+  createdAt      DateTime     @default(now()) @map("created_at")
+  updatedAt      DateTime     @updatedAt @map("updated_at")
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
 }

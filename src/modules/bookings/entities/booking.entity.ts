@@ -1,5 +1,10 @@
 import type { Booking, BookingStatus, Service } from '@prisma/client';
 
+// The value phone numbers take while a booking is still locked.
+// The mapper below never returns real digits until contactUnlocked
+// is true, so the gate is server-side, not UI-only.
+export const MASKED_PHONE = 'masked';
+
 export interface BookingServiceSummary {
   id: string;
   providerId: string;
@@ -8,11 +13,16 @@ export interface BookingServiceSummary {
   priceAmount: number;
   visitCharges: number;
   categoryId: string;
+  // The provider's phone: the real number only once the booking is
+  // unlocked, MASKED_PHONE while it is locked.
+  providerPhone: string;
 }
 
 export interface BookingSeekerSummary {
   id: string;
   name: string;
+  // The seeker's phone: the real number only once the booking is
+  // unlocked, MASKED_PHONE while it is locked.
   phone: string;
 }
 
@@ -26,6 +36,7 @@ export interface BookingEntity {
   note: string;
   neededAt: Date;
   status: BookingStatus;
+  contactUnlocked: boolean;
   createdAt: Date;
   updatedAt: Date;
   seeker?: BookingSeekerSummary;
@@ -37,10 +48,17 @@ type BookingRow = Booking & {
   service?: Pick<
     Service,
     'id' | 'providerId' | 'title' | 'description' | 'priceAmount' | 'visitCharges' | 'categoryId'
-  >;
+  > & {
+    provider?: {
+      id: string;
+      userId: string;
+      user: { id: string; name: string; phone: string };
+    } | null;
+  };
 };
 
 export function toBookingEntity(row: BookingRow): BookingEntity {
+  const unlocked = row.contactUnlocked;
   const entity: BookingEntity = {
     id: row.id,
     seekerId: row.seekerId,
@@ -51,6 +69,7 @@ export function toBookingEntity(row: BookingRow): BookingEntity {
     note: row.note,
     neededAt: row.neededAt,
     status: row.status,
+    contactUnlocked: unlocked,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -58,10 +77,11 @@ export function toBookingEntity(row: BookingRow): BookingEntity {
     entity.seeker = {
       id: row.seeker.id,
       name: row.seeker.name,
-      phone: row.seeker.phone,
+      phone: unlocked ? row.seeker.phone : MASKED_PHONE,
     };
   }
   if (row.service) {
+    const providerPhone = row.service.provider?.user.phone;
     entity.service = {
       id: row.service.id,
       providerId: row.service.providerId,
@@ -70,6 +90,7 @@ export function toBookingEntity(row: BookingRow): BookingEntity {
       priceAmount: row.service.priceAmount,
       visitCharges: row.service.visitCharges,
       categoryId: row.service.categoryId,
+      providerPhone: unlocked && providerPhone ? providerPhone : MASKED_PHONE,
     };
   }
   return entity;

@@ -2,12 +2,15 @@ import './load-env.js';
 import { StandardSchemaValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
+import { IoAdapter } from '@nestjs/platform-socket.io';
 import { AppModule, ObserveInstrument } from './app.module.js';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     instrument: ObserveInstrument,
   });
+  // Socket.io adapter for the realtime gateway (ServioGateway).
+  app.useWebSocketAdapter(new IoAdapter(app));
   // Service photos are sent as base64 data URLs in JSON; the default
   // ~100kb body limit rejects phone-camera images. 10mb covers a few
   // compressed JPEGs without opening the door to unbounded payloads.

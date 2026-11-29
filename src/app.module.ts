@@ -8,6 +8,9 @@ import { ServicesModule } from './modules/services/services.module.js';
 import { JobsModule } from './modules/jobs/jobs.module.js';
 import { WalletsModule } from './modules/wallets/wallets.module.js';
 import { BookingsModule } from './modules/bookings/bookings.module.js';
+import { CitiesModule } from './modules/cities/cities.module.js';
+import { MessagesModule } from './modules/messages/messages.module.js';
+import { RealtimeModule } from './realtime/realtime.module.js';
 
 export const { ObserveModule, ObserveInstrument } = createObserveModule();
 
@@ -22,11 +25,14 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
       serviceId: 'servio-backend',
     }),
     PrismaModule,
+    RealtimeModule,
     UsersModule,
     ServicesModule,
     JobsModule,
     WalletsModule,
     BookingsModule,
+    CitiesModule,
+    MessagesModule,
   ],
   controllers: [AppController],
   providers: [AppService],

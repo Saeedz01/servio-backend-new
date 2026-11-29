@@ -1,0 +1,119 @@
+import { ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { PrismaService } from '../../prisma/prisma.service.js';
+import { ServioGateway } from '../../realtime/servio.gateway.js';
+import type { ListConversationsQuery } from './dto/list-conversations.dto.js';
+import type { ListMessagesQuery } from './dto/list-messages.dto.js';
+import type { CreateMessageDto } from './dto/create-message.dto.js';
+import type { MarkReadDto } from './dto/mark-read.dto.js';
+import { toConversationEntity, type ConversationEntity } from './entities/conversation.entity.js';
+import { toMessageEntity, type MessageEntity } from './entities/message.entity.js';
+
+// Always load the booking, the seeker, and the provider (with its
+// user) together with a conversation, so the response can show the
+// booking status and the other party's name.
+const conversationInclude = {
+  booking: { select: { id: true, status: true, contactUnlocked: true } },
+  seeker: { select: { id: true, name: true } },
+  provider: {
+    select: {
+      id: true,
+      userId: true,
+      user: { select: { id: true, name: true } },
+    },
+  },
+} as const;
+
+const messageInclude = {
+  sender: { select: { id: true, name: true } },
+} as const;
+
+@Injectable()
+export class MessagesService {
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly gateway?: ServioGateway,
+  ) {}
+
+  async findAll(query: ListConversationsQuery): Promise<ConversationEntity[]> {
+    const user = await this.prisma.user.findUnique({ where: { id: query.userId } });
+    if (!user) {
+      throw new NotFoundException(`User "${query.userId}" was not found.`);
+    }
+    const provider = await this.prisma.provider.findUnique({ where: { userId: query.userId } });
+    const rows = await this.prisma.conversation.findMany({
+      where: {
+        OR: [
+          { seekerId: query.userId },
+          ...(provider ? [{ providerId: provider.id }] : []),
+        ],
+      },
+      include: {
+        ...conversationInclude,
+        messages: { orderBy: { createdAt: 'desc' }, take: 1, include: messageInclude },
+      },
+      orderBy: { updatedAt: 'desc' },
+    });
+    return rows.map((row) => toConversationEntity(row, query.userId));
+  }
+
+  async findMessages(id: string, query: ListMessagesQuery): Promise<MessageEntity[]> {
+    await this.loadConversationForParty(id, query.userId);
+    const rows = await this.prisma.message.findMany({
+      where: { conversationId: id },
+      include: messageInclude,
+      orderBy: { createdAt: 'asc' },
+    });
+    return rows.map(toMessageEntity);
+  }
+
+  // The gate: only a party to the conversation may write, and only
+  // once the linked booking's contact has been unlocked (accept).
+  // A direct call with no unlock gets a 403, not a message.
+  async createMessage(id: string, dto: CreateMessageDto): Promise<MessageEntity> {
+    const conversation = await this.loadConversationForParty(id, dto.senderId);
+    if (!conversation.booking.contactUnlocked) {
+      throw new ForbiddenException(
+        'Messages are locked until the provider accepts the booking.',
+      );
+    }
+    const row = await this.prisma.message.create({
+      data: { conversationId: id, senderId: dto.senderId, body: dto.body },
+      include: messageInclude,
+    });
+    const entity = toMessageEntity(row);
+    const otherUserId =
+      dto.senderId === conversation.seekerId
+        ? conversation.provider.userId
+        : conversation.seekerId;
+    this.gateway?.emitMessageCreated(otherUserId, entity);
+    return entity;
+  }
+
+  async markRead(id: string, dto: MarkReadDto): Promise<{ updated: number }> {
+    await this.loadConversationForParty(id, dto.userId);
+    const result = await this.prisma.message.updateMany({
+      where: { conversationId: id, senderId: { not: dto.userId }, isRead: false },
+      data: { isRead: true },
+    });
+    return { updated: result.count };
+  }
+
+  // Loads a conversation and enforces the party check: the caller
+  // must be the seeker or the provider's user. 404 for a missing
+  // conversation, 403 for anyone else.
+  private async loadConversationForParty(id: string, userId: string) {
+    const conversation = await this.prisma.conversation.findUnique({
+      where: { id },
+      include: conversationInclude,
+    });
+    if (!conversation) {
+      throw new NotFoundException(`Conversation "${id}" was not found.`);
+    }
+    const isParty =
+      userId === conversation.seekerId || userId === conversation.provider.userId;
+    if (!isParty) {
+      throw new ForbiddenException('Only a party to the conversation can access it.');
+    }
+    return conversation;
+  }
+}

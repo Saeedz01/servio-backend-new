@@ -3,9 +3,11 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import { ServioGateway } from '../../realtime/servio.gateway.js';
 import type { CreateJobDto } from './dto/create-job.dto.js';
 import type { UpdateJobDto } from './dto/update-job.dto.js';
 import type { ListJobsQuery } from './dto/list-jobs.dto.js';
@@ -21,7 +23,10 @@ const jobInclude = {
 
 @Injectable()
 export class JobsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly gateway?: ServioGateway,
+  ) {}
 
   // Post a job. Only a user with the seeker role can post one, and
   // the category must exist. Every job starts out PENDING.
@@ -55,7 +60,9 @@ export class JobsService {
       },
       include: jobInclude,
     });
-    return toJobEntity(job);
+    const entity = toJobEntity(job);
+    this.gateway?.emitJobPosted(entity);
+    return entity;
   }
 
   async findAll(query: ListJobsQuery): Promise<JobEntity[]> {

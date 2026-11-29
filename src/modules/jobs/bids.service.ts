@@ -1,5 +1,6 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import { ServioGateway } from '../../realtime/servio.gateway.js';
 import type { CreateBidDto } from './dto/create-bid.dto.js';
 import type { UpdateBidDto } from './dto/update-bid.dto.js';
 import type { ListBidsQuery } from './dto/list-bids.dto.js';
@@ -13,7 +14,10 @@ const bidInclude = {
 
 @Injectable()
 export class BidsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly gateway?: ServioGateway,
+  ) {}
 
   // Bid on a job. A provider can bid only once per job, and only
   // while the job is still pending.
@@ -45,7 +49,9 @@ export class BidsService {
       },
       include: bidInclude,
     });
-    return toBidEntity(bid);
+    const entity = toBidEntity(bid);
+    this.gateway?.emitBidPlaced(job.seekerId, entity);
+    return entity;
   }
 
   async findAll(query: ListBidsQuery): Promise<BidEntity[]> {

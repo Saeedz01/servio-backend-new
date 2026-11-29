@@ -121,6 +121,16 @@ async function main(): Promise<void> {
     areas[area.slug] = row.id;
   }
 
+  // Service cities: the same 7 localities as the areas above. The
+  // list is flagged to Saeed — he may rename or extend it.
+  for (const area of AREAS) {
+    await prisma.serviceCity.upsert({
+      where: { slug: area.slug },
+      update: { name: area.name, nameRoman: area.name },
+      create: { name: area.name, nameRoman: area.name, slug: area.slug, isActive: true },
+    });
+  }
+
   // Service categories
   const categories: Record<string, string> = {};
   for (const category of CATEGORIES) {
@@ -212,7 +222,7 @@ async function main(): Promise<void> {
     }
   }
 
-  console.log('Seed done: 3 roles, 7 areas, 10 categories, 3 users, 2 services, provider wallet.');
+  console.log('Seed done: 3 roles, 7 areas, 7 cities, 10 categories, 3 users, 2 services, provider wallet.');
 }
 
 await main()

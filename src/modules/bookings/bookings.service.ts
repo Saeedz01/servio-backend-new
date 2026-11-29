@@ -1,9 +1,23 @@
-import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import { ServioGateway } from '../../realtime/servio.gateway.js';
 import type { CreateBookingDto } from './dto/create-booking.dto.js';
 import type { ListBookingsQuery } from './dto/list-bookings.dto.js';
 import type { UpdateBookingDto } from './dto/update-booking.dto.js';
+import type { BookingActionDto } from './dto/booking-action.dto.js';
 import { toBookingEntity, type BookingEntity } from './entities/booking.entity.js';
+
+// Tokens charged to the provider for accepting a booking (and
+// unlocking both phone numbers). Charged once, atomically, inside
+// the accept transaction — never with a read-then-update.
+const ACCEPT_TOKEN_COST = 1;
 
 const bookingInclude = {
   seeker: { select: { id: true, name: true, phone: true } },
@@ -16,13 +30,23 @@ const bookingInclude = {
       priceAmount: true,
       visitCharges: true,
       categoryId: true,
+      provider: {
+        select: {
+          id: true,
+          userId: true,
+          user: { select: { id: true, name: true, phone: true } },
+        },
+      },
     },
   },
 } as const;
 
 @Injectable()
 export class BookingsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly gateway?: ServioGateway,
+  ) {}
 
   async create(dto: CreateBookingDto): Promise<BookingEntity> {
     const seeker = await this.prisma.user.findUnique({
@@ -49,7 +73,12 @@ export class BookingsService {
       },
       include: bookingInclude,
     });
-    return toBookingEntity(row);
+    const entity = toBookingEntity(row);
+    const providerUserId = row.service.provider?.userId;
+    if (providerUserId) {
+      this.gateway?.emitBookingRequested(row.seekerId, providerUserId, entity);
+    }
+    return entity;
   }
 
   async findAll(query: ListBookingsQuery): Promise<BookingEntity[]> {
@@ -58,9 +87,7 @@ export class BookingsService {
         seekerId: query.seekerId,
         serviceId: query.serviceId,
         status: query.status,
-        ...(query.providerId
-          ? { service: { providerId: query.providerId } }
-          : {}),
+        ...(query.providerId ? { service: { providerId: query.providerId } } : {}),
       },
       include: bookingInclude,
       orderBy: { createdAt: 'desc' },
@@ -93,5 +120,75 @@ export class BookingsService {
 
   async cancel(id: string): Promise<BookingEntity> {
     return this.update(id, { status: 'CANCELLED' });
+  }
+
+  // Accept a pending booking: spend 1 token, unlock the contacts, and
+  // open the conversation — all in one transaction. If the wallet
+  // cannot cover the token, the conditional decrement matches nothing,
+  // the transaction fails, and the booking stays PENDING.
+  async accept(id: string, dto: BookingActionDto): Promise<BookingEntity> {
+    const existing = await this.prisma.booking.findUnique({
+      where: { id },
+      include: bookingInclude,
+    });
+    if (!existing) throw new NotFoundException(`Booking "${id}" was not found.`);
+    if (existing.service.providerId !== dto.providerId) {
+      throw new ForbiddenException('Only the provider who owns the service can accept this booking.');
+    }
+    if (existing.status !== 'PENDING') {
+      throw new ConflictException('Only a pending booking can be accepted.');
+    }
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const spent = await tx.providerTokenWallet.updateMany({
+        where: { providerId: dto.providerId, balance: { gte: ACCEPT_TOKEN_COST } },
+        data: { balance: { decrement: ACCEPT_TOKEN_COST } },
+      });
+      if (spent.count < 1) {
+        throw new BadRequestException(
+          `Insufficient coins. Accepting a booking costs ${ACCEPT_TOKEN_COST} token.`,
+        );
+      }
+      const accepted = await tx.booking.update({
+        where: { id },
+        data: { status: 'ACCEPTED', contactUnlocked: true },
+        include: bookingInclude,
+      });
+      await tx.conversation.create({
+        data: { bookingId: id, seekerId: existing.seekerId, providerId: dto.providerId },
+      });
+      return accepted;
+    });
+    const entity = toBookingEntity(updated);
+    const providerUserId = updated.service.provider?.userId;
+    if (providerUserId) {
+      this.gateway?.emitBookingAccepted(updated.seekerId, providerUserId, entity);
+    }
+    return entity;
+  }
+
+  // Decline a pending booking: no token movement, no conversation.
+  async decline(id: string, dto: BookingActionDto): Promise<BookingEntity> {
+    const existing = await this.prisma.booking.findUnique({
+      where: { id },
+      include: bookingInclude,
+    });
+    if (!existing) throw new NotFoundException(`Booking "${id}" was not found.`);
+    if (existing.service.providerId !== dto.providerId) {
+      throw new ForbiddenException('Only the provider who owns the service can decline this booking.');
+    }
+    if (existing.status !== 'PENDING') {
+      throw new ConflictException('Only a pending booking can be declined.');
+    }
+    const row = await this.prisma.booking.update({
+      where: { id },
+      data: { status: 'DECLINED' },
+      include: bookingInclude,
+    });
+    const entity = toBookingEntity(row);
+    const providerUserId = row.service.provider?.userId;
+    if (providerUserId) {
+      this.gateway?.emitBookingDeclined(row.seekerId, providerUserId, entity);
+    }
+    return entity;
   }
 }

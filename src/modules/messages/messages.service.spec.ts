@@ -1,0 +1,159 @@
+import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { MessagesService } from './messages.service.js';
+import type { PrismaService } from '../../prisma/prisma.service.js';
+import type { ServioGateway } from '../../realtime/servio.gateway.js';
+
+// A fake PrismaService: every database method is a vi.fn() the test
+// controls. No real database is touched.
+function makePrismaMock() {
+  return {
+    user: { findUnique: vi.fn() },
+    provider: { findUnique: vi.fn() },
+    conversation: { findMany: vi.fn(), findUnique: vi.fn() },
+    message: { findMany: vi.fn(), create: vi.fn(), updateMany: vi.fn() },
+  };
+}
+
+function makeGatewayMock() {
+  return { emitMessageCreated: vi.fn() };
+}
+
+function conversationRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'conversation-1',
+    bookingId: 'booking-1',
+    jobId: null,
+    seekerId: 'seeker-1',
+    providerId: 'provider-1',
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    booking: { id: 'booking-1', status: 'ACCEPTED', contactUnlocked: true },
+    seeker: { id: 'seeker-1', name: 'Ayesha' },
+    provider: {
+      id: 'provider-1',
+      userId: 'provider-user-1',
+      user: { id: 'provider-user-1', name: 'Rafiq Ahmed' },
+    },
+    messages: [],
+    ...overrides,
+  };
+}
+
+function messageRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'message-1',
+    conversationId: 'conversation-1',
+    senderId: 'seeker-1',
+    body: 'Hello',
+    isRead: false,
+    createdAt: new Date('2026-11-29T06:00:00.000Z'),
+    updatedAt: new Date('2026-11-29T06:00:00.000Z'),
+    sender: { id: 'seeker-1', name: 'Ayesha' },
+    ...overrides,
+  };
+}
+
+describe('MessagesService', () => {
+  it('findAll: shows the other party name and the last message to each party', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue({ id: 'seeker-1' });
+    prisma.provider.findUnique.mockResolvedValue(null);
+    prisma.conversation.findMany.mockResolvedValue([
+      conversationRow({ messages: [messageRow()] }),
+    ]);
+    const service = new MessagesService(prisma as unknown as PrismaService);
+
+    const asSeeker = await service.findAll({ userId: 'seeker-1' });
+
+    expect(asSeeker).toHaveLength(1);
+    expect(asSeeker[0].otherParty).toEqual({ id: 'provider-user-1', name: 'Rafiq Ahmed' });
+    expect(asSeeker[0].lastMessage?.body).toBe('Hello');
+    expect(asSeeker[0].booking?.contactUnlocked).toBe(true);
+
+    prisma.user.findUnique.mockResolvedValue({ id: 'provider-user-1' });
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
+    const asProvider = await service.findAll({ userId: 'provider-user-1' });
+    expect(asProvider[0].otherParty).toEqual({ id: 'seeker-1', name: 'Ayesha' });
+  });
+
+  it('findAll: rejects an unknown user', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(null);
+    const service = new MessagesService(prisma as unknown as PrismaService);
+
+    await expect(service.findAll({ userId: 'missing' })).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('findMessages: rejects a non-party and a missing conversation', async () => {
+    const prisma = makePrismaMock();
+    prisma.conversation.findUnique.mockResolvedValue(conversationRow());
+    const service = new MessagesService(prisma as unknown as PrismaService);
+
+    await expect(
+      service.findMessages('conversation-1', { userId: 'stranger-1' }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+
+    prisma.conversation.findUnique.mockResolvedValue(null);
+    await expect(
+      service.findMessages('missing', { userId: 'seeker-1' }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('createMessage: blocks messages while the booking is still locked', async () => {
+    const prisma = makePrismaMock();
+    prisma.conversation.findUnique.mockResolvedValue(
+      conversationRow({
+        booking: { id: 'booking-1', status: 'PENDING', contactUnlocked: false },
+      }),
+    );
+    const service = new MessagesService(prisma as unknown as PrismaService);
+
+    await expect(
+      service.createMessage('conversation-1', { senderId: 'seeker-1', body: 'Hello' }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.message.create).not.toHaveBeenCalled();
+  });
+
+  it('createMessage: blocks a non-party, and notifies only the other party', async () => {
+    const prisma = makePrismaMock();
+    const gateway = makeGatewayMock();
+    prisma.conversation.findUnique.mockResolvedValue(conversationRow());
+    const service = new MessagesService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as ServioGateway,
+    );
+
+    await expect(
+      service.createMessage('conversation-1', { senderId: 'stranger-1', body: 'Hello' }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+
+    prisma.message.create.mockResolvedValue(messageRow());
+    const created = await service.createMessage('conversation-1', {
+      senderId: 'seeker-1',
+      body: 'Hello',
+    });
+
+    expect(created.body).toBe('Hello');
+    expect(created.sender?.name).toBe('Ayesha');
+    expect(gateway.emitMessageCreated).toHaveBeenCalledWith('provider-user-1', created);
+  });
+
+  it('markRead: marks only the other party messages read, and rejects a non-party', async () => {
+    const prisma = makePrismaMock();
+    prisma.conversation.findUnique.mockResolvedValue(conversationRow());
+    prisma.message.updateMany.mockResolvedValue({ count: 2 });
+    const service = new MessagesService(prisma as unknown as PrismaService);
+
+    const result = await service.markRead('conversation-1', { userId: 'seeker-1' });
+
+    expect(result).toEqual({ updated: 2 });
+    expect(prisma.message.updateMany).toHaveBeenCalledWith({
+      where: { conversationId: 'conversation-1', senderId: { not: 'seeker-1' }, isRead: false },
+      data: { isRead: true },
+    });
+
+    await expect(
+      service.markRead('conversation-1', { userId: 'stranger-1' }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+  });
+});
