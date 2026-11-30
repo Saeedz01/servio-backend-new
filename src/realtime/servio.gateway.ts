@@ -34,6 +34,15 @@ export class ServioGateway implements OnGatewayConnection {
     this.server?.to(`user:${seekerUserId}`).emit('bid.updated', bid);
   }
 
+  // An awarded job goes to both parties' rooms, under its own
+  // event name so list views can refresh on it, in the same shape
+  // as booking.accepted: both rooms, the awarded job as payload.
+  // It fires only after the award transaction has succeeded.
+  emitJobAwarded(seekerUserId: string, providerUserId: string, job: unknown): void {
+    this.server?.to(`user:${seekerUserId}`).emit('job.awarded', job);
+    this.server?.to(`user:${providerUserId}`).emit('job.awarded', job);
+  }
+
   emitBookingRequested(seekerUserId: string, providerUserId: string, booking: unknown): void {
     this.server?.to(`user:${seekerUserId}`).emit('booking.requested', booking);
     this.server?.to(`user:${providerUserId}`).emit('booking.requested', booking);

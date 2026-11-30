@@ -20,6 +20,7 @@ function makePrismaMock() {
     },
     bid: { findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
     contactReveal: { findUnique: vi.fn(), count: vi.fn(), create: vi.fn() },
+    conversation: { findUnique: vi.fn(), create: vi.fn() },
     providerTokenWallet: { findUnique: vi.fn(), updateMany: vi.fn() },
     $transaction: vi.fn(),
   };
@@ -172,7 +173,15 @@ describe('JobsService', () => {
   it('award: awards the job, accepts the picked bid, rejects the rest', async () => {
     const prisma = makePrismaMock();
     prisma.job.findUnique.mockResolvedValue(jobRow());
-    prisma.bid.findUnique.mockResolvedValue({ id: 'bid-1', jobId: 'job-1', status: 'PENDING' });
+    prisma.bid.findUnique.mockResolvedValue({
+      id: 'bid-1',
+      jobId: 'job-1',
+      providerId: 'provider-1',
+      status: 'PENDING',
+    });
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1', userId: 'user-provider-1' });
+    prisma.contactReveal.findUnique.mockResolvedValue(null);
+    prisma.conversation.findUnique.mockResolvedValue(null);
     prisma.job.update.mockResolvedValue(jobRow({ status: 'AWARDED' }));
     prisma.bid.update.mockResolvedValue({ id: 'bid-1', status: 'ACCEPTED' });
     prisma.bid.updateMany.mockResolvedValue({ count: 1 });
@@ -190,6 +199,144 @@ describe('JobsService', () => {
       where: { jobId: 'job-1', status: 'PENDING', id: { not: 'bid-1' } },
       data: { status: 'REJECTED' },
     });
+  });
+
+  it('award: unlocks the contact for free, creates the job conversation, and emits job.awarded', async () => {
+    const prisma = makePrismaMock();
+    const gateway = { emitJobAwarded: vi.fn() };
+    prisma.job.findUnique.mockResolvedValue(jobRow());
+    prisma.bid.findUnique.mockResolvedValue({
+      id: 'bid-1',
+      jobId: 'job-1',
+      providerId: 'provider-1',
+      status: 'PENDING',
+    });
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1', userId: 'user-provider-1' });
+    prisma.contactReveal.findUnique.mockResolvedValue(null);
+    prisma.contactReveal.create.mockResolvedValue(revealRow({ jobId: null, tokensCharged: 0 }));
+    prisma.conversation.findUnique.mockResolvedValue(null);
+    prisma.conversation.create.mockResolvedValue({ id: 'conversation-1', jobId: 'job-1' });
+    prisma.job.update.mockResolvedValue(jobRow({ status: 'AWARDED' }));
+    prisma.bid.update.mockResolvedValue({ id: 'bid-1', status: 'ACCEPTED' });
+    prisma.bid.updateMany.mockResolvedValue({ count: 1 });
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = new JobsService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as Parameters<typeof JobsService>[1],
+    );
+
+    const awarded = await service.award('job-1', { bidId: 'bid-1' });
+
+    expect(awarded.status).toBe('AWARDED');
+    // Free unlock: a ContactReveal row for the pair, no wallet touch,
+    // and a NULL jobId so it consumes no per-job cap slot.
+    expect(prisma.contactReveal.create).toHaveBeenCalledWith({
+      data: { providerId: 'provider-1', seekerId: 'user-1', jobId: null, tokensCharged: 0 },
+    });
+    expect(prisma.providerTokenWallet.updateMany).not.toHaveBeenCalled();
+    expect(prisma.conversation.create).toHaveBeenCalledWith({
+      data: { bookingId: null, jobId: 'job-1', seekerId: 'user-1', providerId: 'provider-1' },
+    });
+    expect(gateway.emitJobAwarded).toHaveBeenCalledWith('user-1', 'user-provider-1', awarded);
+  });
+
+  it('award: reuses an existing reveal and conversation, charging nothing and duplicating neither', async () => {
+    const prisma = makePrismaMock();
+    const gateway = { emitJobAwarded: vi.fn() };
+    prisma.job.findUnique.mockResolvedValue(jobRow());
+    prisma.bid.findUnique.mockResolvedValue({
+      id: 'bid-1',
+      jobId: 'job-1',
+      providerId: 'provider-1',
+      status: 'PENDING',
+    });
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1', userId: 'user-provider-1' });
+    // The pair already paid for a reveal on this job; the row stays
+    // exactly as it was, and a conversation already exists for it.
+    prisma.contactReveal.findUnique.mockResolvedValue(revealRow());
+    prisma.conversation.findUnique.mockResolvedValue({ id: 'conversation-1', jobId: 'job-1' });
+    prisma.job.update.mockResolvedValue(jobRow({ status: 'AWARDED' }));
+    prisma.bid.update.mockResolvedValue({ id: 'bid-1', status: 'ACCEPTED' });
+    prisma.bid.updateMany.mockResolvedValue({ count: 0 });
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = new JobsService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as Parameters<typeof JobsService>[1],
+    );
+
+    const awarded = await service.award('job-1', { bidId: 'bid-1' });
+
+    expect(awarded.status).toBe('AWARDED');
+    expect(prisma.contactReveal.create).not.toHaveBeenCalled();
+    expect(prisma.conversation.create).not.toHaveBeenCalled();
+    expect(prisma.providerTokenWallet.updateMany).not.toHaveBeenCalled();
+    expect(gateway.emitJobAwarded).toHaveBeenCalledTimes(1);
+  });
+
+  it('award: rejects invalid states with zero side effects — no unlock, no conversation, no emit', async () => {
+    const gateway = { emitJobAwarded: vi.fn() };
+    const bidRow = { id: 'bid-1', jobId: 'job-1', providerId: 'provider-1', status: 'PENDING' };
+
+    // Unknown job.
+    const missingJob = makePrismaMock();
+    missingJob.job.findUnique.mockResolvedValue(null);
+    const missingJobService = new JobsService(
+      missingJob as unknown as PrismaService,
+      gateway as unknown as Parameters<typeof JobsService>[1],
+    );
+    await expect(missingJobService.award('missing', { bidId: 'bid-1' })).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+
+    // Re-award of an already awarded job, and a non-pending job.
+    for (const status of ['AWARDED', 'CANCELLED']) {
+      const prisma = makePrismaMock();
+      prisma.job.findUnique.mockResolvedValue(jobRow({ status }));
+      const service = new JobsService(
+        prisma as unknown as PrismaService,
+        gateway as unknown as Parameters<typeof JobsService>[1],
+      );
+      await expect(service.award('job-1', { bidId: 'bid-1' })).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.contactReveal.create).not.toHaveBeenCalled();
+      expect(prisma.conversation.create).not.toHaveBeenCalled();
+    }
+
+    // Unknown bid, and a bid belonging to another job.
+    for (const bid of [null, { ...bidRow, id: 'bid-9', jobId: 'job-2' }]) {
+      const prisma = makePrismaMock();
+      prisma.job.findUnique.mockResolvedValue(jobRow());
+      prisma.bid.findUnique.mockResolvedValue(bid);
+      const service = new JobsService(
+        prisma as unknown as PrismaService,
+        gateway as unknown as Parameters<typeof JobsService>[1],
+      );
+      await expect(service.award('job-1', { bidId: 'bid-9' })).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.contactReveal.create).not.toHaveBeenCalled();
+      expect(prisma.conversation.create).not.toHaveBeenCalled();
+    }
+
+    // The bid's provider no longer exists.
+    const missingProvider = makePrismaMock();
+    missingProvider.job.findUnique.mockResolvedValue(jobRow());
+    missingProvider.bid.findUnique.mockResolvedValue(bidRow);
+    missingProvider.provider.findUnique.mockResolvedValue(null);
+    const missingProviderService = new JobsService(
+      missingProvider as unknown as PrismaService,
+      gateway as unknown as Parameters<typeof JobsService>[1],
+    );
+    await expect(
+      missingProviderService.award('job-1', { bidId: 'bid-1' }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+
+    expect(missingJob.$transaction).not.toHaveBeenCalled();
+    expect(missingProvider.$transaction).not.toHaveBeenCalled();
+    expect(gateway.emitJobAwarded).not.toHaveBeenCalled();
   });
 
   it('award: rejects a non-pending job and a bid from another job', async () => {

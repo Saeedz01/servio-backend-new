@@ -6,7 +6,9 @@ import { toMessageEntity, type MessageEntity } from './message.entity.js';
 // viewer who asked), and the last message when one was loaded.
 export interface ConversationEntity {
   id: string;
-  bookingId: string;
+  // NULL for a job conversation (created by the award transaction);
+  // a booking conversation always carries its booking id.
+  bookingId: string | null;
   jobId: string | null;
   seekerId: string;
   providerId: string;
@@ -18,7 +20,8 @@ export interface ConversationEntity {
 }
 
 type ConversationRow = Conversation & {
-  booking?: { id: string; status: BookingStatus; contactUnlocked: boolean };
+  // NULL for a job conversation, whose bookingId is NULL.
+  booking?: { id: string; status: BookingStatus; contactUnlocked: boolean } | null;
   seeker?: { id: string; name: string };
   provider?: {
     id: string;

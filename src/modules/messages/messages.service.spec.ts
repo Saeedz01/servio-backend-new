@@ -114,6 +114,29 @@ describe('MessagesService', () => {
     expect(prisma.message.create).not.toHaveBeenCalled();
   });
 
+  it('createMessage: allows messages in a job conversation, which has no booking to lock it', async () => {
+    const prisma = makePrismaMock();
+    const gateway = makeGatewayMock();
+    // A conversation created by the award transaction: no booking,
+    // jobId set. The award unlocked it, so no 403.
+    prisma.conversation.findUnique.mockResolvedValue(
+      conversationRow({ bookingId: null, jobId: 'job-1', booking: null }),
+    );
+    const service = new MessagesService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as ServioGateway,
+    );
+
+    prisma.message.create.mockResolvedValue(messageRow());
+    const created = await service.createMessage('conversation-1', {
+      senderId: 'seeker-1',
+      body: 'Hello',
+    });
+
+    expect(created.body).toBe('Hello');
+    expect(gateway.emitMessageCreated).toHaveBeenCalledWith('provider-user-1', created);
+  });
+
   it('createMessage: blocks a non-party, and notifies only the other party', async () => {
     const prisma = makePrismaMock();
     const gateway = makeGatewayMock();

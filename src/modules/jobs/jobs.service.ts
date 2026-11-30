@@ -160,7 +160,28 @@ export class JobsService {
 
   // Award a job to one bid, in a single transaction: the job becomes
   // AWARDED, the picked bid becomes ACCEPTED, and every other pending
-  // bid on the job becomes REJECTED.
+  // bid on the job becomes REJECTED. The same transaction ALSO
+  // unlocks the contact and opens the chat, so a failed award leaves
+  // nothing behind and a successful one needs no second call:
+  //  - Contact unlock reuses the reveal mechanism: a ContactReveal
+  //    row for the seeker–provider pair, which is exactly what the
+  //    reveal endpoint's pair check looks for, so a later reveal
+  //    returns the real phone free (alreadyRevealed). It is created
+  //    only when the pair has no row yet — a pair that already paid
+  //    keeps its charged row untouched — with tokensCharged 0 and
+  //    no wallet touch, so the provider is never charged for an
+  //    award. Its jobId stays NULL, so the row consumes no slot in
+  //    the per-job reveal cap, which counts rows attributed to the
+  //    job; the pair check is global, so the unlock still holds for
+  //    this job. The pair unique constraint is the backstop.
+  //  - Conversation: one row with jobId set and bookingId NULL (the
+  //    schema allows a booking-less conversation; jobId is unique).
+  //    An existing conversation for the job is linked, never
+  //    duplicated. The award itself is the unlock, so messages in
+  //    it are open at once (see MessagesService).
+  // After the transaction commits, both parties are told live with
+  // `job.awarded`. The guards run first, before any write or emit,
+  // so a rejected award changes nothing.
   async award(id: string, dto: AwardJobDto): Promise<JobEntity> {
     const job = await this.findOne(id);
     if (job.status !== 'PENDING') {
@@ -169,6 +190,13 @@ export class JobsService {
     const bid = await this.prisma.bid.findUnique({ where: { id: dto.bidId } });
     if (!bid || bid.jobId !== id) {
       throw new NotFoundException(`Bid "${dto.bidId}" was not found on this job.`);
+    }
+    const provider = await this.prisma.provider.findUnique({
+      where: { id: bid.providerId },
+      select: { userId: true },
+    });
+    if (!provider) {
+      throw new NotFoundException(`Provider "${bid.providerId}" was not found.`);
     }
     const awarded = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.job.update({
@@ -181,9 +209,38 @@ export class JobsService {
         where: { jobId: id, status: 'PENDING', id: { not: dto.bidId } },
         data: { status: 'REJECTED' },
       });
+      const pairWhere = {
+        seekerId_providerId: { seekerId: job.seekerId, providerId: bid.providerId },
+      };
+      const existingReveal = await tx.contactReveal.findUnique({ where: pairWhere });
+      if (!existingReveal) {
+        await tx.contactReveal.create({
+          data: {
+            providerId: bid.providerId,
+            seekerId: job.seekerId,
+            jobId: null,
+            tokensCharged: 0,
+          },
+        });
+      }
+      const existingConversation = await tx.conversation.findUnique({
+        where: { jobId: id },
+      });
+      if (!existingConversation) {
+        await tx.conversation.create({
+          data: {
+            bookingId: null,
+            jobId: id,
+            seekerId: job.seekerId,
+            providerId: bid.providerId,
+          },
+        });
+      }
       return updated;
     });
-    return toJobEntity(awarded);
+    const entity = toJobEntity(awarded);
+    this.gateway?.emitJobAwarded(job.seekerId, provider.userId, entity);
+    return entity;
   }
 
   async cancel(id: string): Promise<JobEntity> {

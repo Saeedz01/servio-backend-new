@@ -128,6 +128,21 @@ describe('ServioGateway', () => {
     expect(server.emit).not.toHaveBeenCalled();
   });
 
+  it('emitJobAwarded: goes to both parties rooms as job.awarded', () => {
+    const gateway = new ServioGateway();
+    const server = makeServerMock();
+    gateway.server = server as never;
+    const job = { id: 'job-1', status: 'AWARDED' };
+
+    gateway.emitJobAwarded('seeker-1', 'provider-user-1', job);
+
+    expect(server.calls).toEqual([
+      { room: 'user:seeker-1', event: 'job.awarded', payload: job },
+      { room: 'user:provider-user-1', event: 'job.awarded', payload: job },
+    ]);
+    expect(server.emit).not.toHaveBeenCalled();
+  });
+
   it('emitMessageCreated: goes only to the other party room', () => {
     const gateway = new ServioGateway();
     const server = makeServerMock();

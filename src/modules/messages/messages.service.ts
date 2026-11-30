@@ -66,12 +66,13 @@ export class MessagesService {
     return rows.map(toMessageEntity);
   }
 
-  // The gate: only a party to the conversation may write, and only
-  // once the linked booking's contact has been unlocked (accept).
-  // A direct call with no unlock gets a 403, not a message.
+  // The gate: only a party to the conversation may write, and a
+  // booking conversation only once its booking's contact has been
+  // unlocked (accept). A job conversation has no booking — the
+  // award unlocked it — so the gate never locks it.
   async createMessage(id: string, dto: CreateMessageDto): Promise<MessageEntity> {
     const conversation = await this.loadConversationForParty(id, dto.senderId);
-    if (!conversation.booking.contactUnlocked) {
+    if (conversation.booking && !conversation.booking.contactUnlocked) {
       throw new ForbiddenException(
         'Messages are locked until the provider accepts the booking.',
       );

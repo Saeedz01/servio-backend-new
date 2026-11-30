@@ -248,13 +248,15 @@ model Bid {
 }
 
 // One chat per booking, created when the provider accepts the booking
-// (spending 1 token). jobId is reserved for future job-linked chats;
-// no writer sets it yet.
+// (spending 1 token); or one chat per awarded job, created by the
+// award transaction with bookingId NULL and jobId set. jobId is
+// unique, so a job has at most one conversation; a job chat is
+// unlocked by the award itself, so it needs no booking.
 model Conversation {
   id         String    @id @default(uuid()) @db.Uuid
-  bookingId  String    @unique @map("booking_id") @db.Uuid
-  booking    Booking   @relation(fields: [bookingId], references: [id], onDelete: Cascade)
-  jobId      String?   @map("job_id") @db.Uuid
+  bookingId  String?   @unique @map("booking_id") @db.Uuid
+  booking    Booking?  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  jobId      String?   @unique @map("job_id") @db.Uuid
   job        Job?      @relation(fields: [jobId], references: [id], onDelete: SetNull)
   seekerId   String    @map("seeker_id") @db.Uuid
   seeker     User      @relation(fields: [seekerId], references: [id], onDelete: Cascade)
@@ -288,7 +290,11 @@ model Message {
 // The unique pair constraint is the database backstop for that rule.
 // jobId records the job of the FIRST (charged) reveal only, for
 // context and for the per-job reveal cap; later free reveals for the
-// same pair create no new row and consume no cap slot.
+// same pair create no new row and consume no cap slot. An award
+// unlock (see jobs.service.ts award()) creates a row with jobId NULL
+// and tokensCharged 0: the pair check is global, so the unlock holds
+// for every job, and a NULL jobId keeps the free row out of the
+// per-job cap count.
 model ContactReveal {
   id            String   @id @default(uuid()) @db.Uuid
   providerId    String   @map("provider_id") @db.Uuid
