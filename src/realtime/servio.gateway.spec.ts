@@ -15,8 +15,8 @@ function makeServerMock() {
   return { calls, to, emit };
 }
 
-function makeClient(query: Record<string, unknown>) {
-  return { handshake: { query }, join: vi.fn() };
+function makeClient(query: Record<string, unknown>, auth?: Record<string, unknown>) {
+  return { handshake: { query, ...(auth === undefined ? {} : { auth }) }, join: vi.fn() };
 }
 
 describe('ServioGateway', () => {
@@ -27,6 +27,32 @@ describe('ServioGateway', () => {
     gateway.handleConnection(client as never);
 
     expect(client.join).toHaveBeenCalledWith('user:user-1');
+  });
+
+  it('handleConnection: joins the user room from handshake auth when query is absent', () => {
+    const gateway = new ServioGateway();
+    const client = makeClient({}, { userId: 'user-2' });
+
+    gateway.handleConnection(client as never);
+
+    expect(client.join).toHaveBeenCalledWith('user:user-2');
+  });
+
+  it('handleConnection: auth wins over query, and empty ids join nothing', () => {
+    const gateway = new ServioGateway();
+    const both = makeClient({ userId: 'query-id' }, { userId: 'auth-id' });
+
+    gateway.handleConnection(both as never);
+
+    expect(both.join).toHaveBeenCalledWith('user:auth-id');
+
+    const emptyAuth = makeClient({ userId: 'query-id' }, { userId: '  ' });
+    gateway.handleConnection(emptyAuth as never);
+    expect(emptyAuth.join).toHaveBeenCalledWith('user:query-id');
+
+    const emptyBoth = makeClient({}, { userId: '' });
+    gateway.handleConnection(emptyBoth as never);
+    expect(emptyBoth.join).not.toHaveBeenCalled();
   });
 
   it('handleConnection: joins nothing without a userId', () => {
@@ -61,6 +87,31 @@ describe('ServioGateway', () => {
       { room: 'user:seeker-1', event: 'booking.accepted', payload: booking },
       { room: 'user:provider-user-1', event: 'booking.accepted', payload: booking },
     ]);
+
+    server.calls.length = 0;
+    gateway.emitBookingRequested('seeker-1', 'provider-user-1', booking);
+    gateway.emitBookingDeclined('seeker-1', 'provider-user-1', booking);
+
+    expect(server.calls).toEqual([
+      { room: 'user:seeker-1', event: 'booking.requested', payload: booking },
+      { room: 'user:provider-user-1', event: 'booking.requested', payload: booking },
+      { room: 'user:seeker-1', event: 'booking.declined', payload: booking },
+      { room: 'user:provider-user-1', event: 'booking.declined', payload: booking },
+    ]);
+  });
+
+  it('emitBidPlaced: goes only to the seeker room, carrying the job id to refresh by', () => {
+    const gateway = new ServioGateway();
+    const server = makeServerMock();
+    gateway.server = server as never;
+    const bid = { id: 'bid-1', jobId: 'job-1', providerId: 'provider-1', status: 'PENDING' };
+
+    gateway.emitBidPlaced('seeker-1', bid);
+
+    expect(server.calls).toEqual([
+      { room: 'user:seeker-1', event: 'bid.placed', payload: bid },
+    ]);
+    expect(server.emit).not.toHaveBeenCalled();
   });
 
   it('emitMessageCreated: goes only to the other party room', () => {

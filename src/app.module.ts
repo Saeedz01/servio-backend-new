@@ -10,6 +10,7 @@ import { WalletsModule } from './modules/wallets/wallets.module.js';
 import { BookingsModule } from './modules/bookings/bookings.module.js';
 import { CitiesModule } from './modules/cities/cities.module.js';
 import { MessagesModule } from './modules/messages/messages.module.js';
+import { ReviewsModule } from './modules/reviews/reviews.module.js';
 import { RealtimeModule } from './realtime/realtime.module.js';
 
 export const { ObserveModule, ObserveInstrument } = createObserveModule();
@@ -33,6 +34,7 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     BookingsModule,
     CitiesModule,
     MessagesModule,
+    ReviewsModule,
   ],
   controllers: [AppController],
   providers: [AppService],

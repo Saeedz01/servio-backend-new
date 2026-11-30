@@ -73,6 +73,9 @@ model User {
   bookings     Booking[]
   conversations Conversation[]
   sentMessages Message[]
+  contactReveals ContactReveal[]
+  reviews      Review[]
+  helpfulVotes ReviewHelpfulVote[]
   createdAt    DateTime      @default(now()) @map("created_at")
   updatedAt    DateTime      @updatedAt @map("updated_at")
 
@@ -90,6 +93,8 @@ model Provider {
   bids        Bid[]
   tokenWallet ProviderTokenWallet?
   conversations Conversation[]
+  contactReveals ContactReveal[]
+  reviews     Review[]
   createdAt   DateTime             @default(now()) @map("created_at")
   updatedAt   DateTime             @updatedAt @map("updated_at")
 
@@ -195,6 +200,7 @@ model Booking {
   // numbers are then shown, and messages for the booking are open.
   contactUnlocked Boolean       @default(false) @map("contact_unlocked")
   conversation    Conversation?
+  reviews         Review[]
   createdAt       DateTime      @default(now()) @map("created_at")
   updatedAt       DateTime      @updatedAt @map("updated_at")
 
@@ -216,6 +222,8 @@ model Job {
   requestedAt DateTime        @default(now()) @map("requested_at")
   bids        Bid[]
   conversations Conversation[]
+  contactReveals ContactReveal[]
+  reviews     Review[]
   createdAt   DateTime        @default(now()) @map("created_at")
   updatedAt   DateTime        @updatedAt @map("updated_at")
 
@@ -272,4 +280,81 @@ model Message {
 
   @@index([conversationId, createdAt])
   @@map("messages")
+}
+
+// One row per seeker–provider pair whose contact was revealed through
+// a job: the pair is charged exactly once (1 token, see the reveal
+// endpoint), however many jobs of that seeker the provider reveals.
+// The unique pair constraint is the database backstop for that rule.
+// jobId records the job of the FIRST (charged) reveal only, for
+// context and for the per-job reveal cap; later free reveals for the
+// same pair create no new row and consume no cap slot.
+model ContactReveal {
+  id            String   @id @default(uuid()) @db.Uuid
+  providerId    String   @map("provider_id") @db.Uuid
+  provider      Provider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  seekerId      String   @map("seeker_id") @db.Uuid
+  seeker        User     @relation(fields: [seekerId], references: [id], onDelete: Cascade)
+  jobId         String?  @map("job_id") @db.Uuid
+  job           Job?     @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  tokensCharged Int      @default(1) @map("tokens_charged")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  @@unique([seekerId, providerId])
+  @@index([jobId])
+  @@map("contact_reveals")
+}
+
+// A seeker's review of a provider, tied to exactly one context: an
+// accepted booking OR a job whose bid by that provider was awarded.
+// Exactly one of bookingId / jobId is set on create (enforced by the
+// service + Zod schema, not by a CHECK: the FKs use SetNull so a
+// review survives its booking/job row being removed).
+// Uniqueness is one review per seeker per provider per context: two
+// unique constraints, because PostgreSQL treats NULL as distinct in
+// a unique index — a single (seekerId, providerId, bookingId, jobId)
+// constraint would never conflict when either context column is
+// NULL. The booking-context constraint fires for booking reviews
+// (jobId NULL) and the job-context constraint for job reviews
+// (bookingId NULL); a seeker may still hold one review of each kind
+// for the same provider, since they are different contexts.
+model Review {
+  id           String   @id @default(uuid()) @db.Uuid
+  providerId   String   @map("provider_id") @db.Uuid
+  provider     Provider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  seekerId     String   @map("seeker_id") @db.Uuid
+  seeker       User     @relation(fields: [seekerId], references: [id], onDelete: Cascade)
+  statement    String
+  ratingStar   Int      @map("rating_star")
+  helpfulCount Int      @default(0) @map("helpful_count")
+  bookingId    String?  @map("booking_id") @db.Uuid
+  booking      Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  jobId        String?  @map("job_id") @db.Uuid
+  job          Job?     @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  helpfulVotes ReviewHelpfulVote[]
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  @@unique([seekerId, providerId, bookingId])
+  @@unique([seekerId, providerId, jobId])
+  @@index([providerId, createdAt])
+  @@map("reviews")
+}
+
+// One helpful vote per seeker per review. The unique pair is what
+// stops the same seeker double-counting; Review.helpfulCount is a
+// denormalised counter incremented only when a new vote row is
+// created, in the same transaction.
+model ReviewHelpfulVote {
+  id        String   @id @default(uuid()) @db.Uuid
+  reviewId  String   @map("review_id") @db.Uuid
+  review    Review   @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  seekerId  String   @map("seeker_id") @db.Uuid
+  seeker    User     @relation(fields: [seekerId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@unique([reviewId, seekerId])
+  @@map("review_helpful_votes")
 }

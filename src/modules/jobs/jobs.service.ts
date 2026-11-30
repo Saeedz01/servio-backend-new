@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
@@ -12,7 +13,25 @@ import type { CreateJobDto } from './dto/create-job.dto.js';
 import type { UpdateJobDto } from './dto/update-job.dto.js';
 import type { ListJobsQuery } from './dto/list-jobs.dto.js';
 import type { AwardJobDto } from './dto/award-job.dto.js';
+import type { RevealJobDto } from './dto/reveal-job.dto.js';
 import { toJobEntity, type JobEntity } from './entities/job.entity.js';
+import {
+  toContactRevealEntity,
+  type ContactRevealEntity,
+} from './entities/contact-reveal.entity.js';
+
+// Tokens charged to the provider for revealing a job seeker's phone
+// number (see reveal()). Charged once per seeker–provider pair,
+// atomically, inside the reveal transaction — never with a
+// read-then-update, and never through WalletsService.spend, whose
+// default charge is 5 coins and whose balance check is not atomic.
+const REVEAL_TOKEN_COST = 1;
+
+// Most providers whose number is revealed for one job (the demo
+// store's revealCount cap, PRD §6.5). Counts only charged reveals
+// first attributed to the job; a free repeat reveal for an
+// already-charged pair consumes no slot.
+const MAX_REVEALS_PER_JOB = 3;
 
 // Always load the seeker and the category together with a job, so
 // the response can show who posted it and what it is about.
@@ -192,4 +211,129 @@ export class JobsService {
     });
     return toJobEntity(completed);
   }
+
+  // Reveal a job seeker's phone number to a provider for 1 token.
+  // Charging rules, reconciled with the existing code (see the
+  // constants above and the ContactReveal schema comment):
+  //  - Price is 1 token, like a booking accept — NOT the demo
+  //    store / WalletsService.spend default of 5 coins. The
+  //    pinned contract for this endpoint fixes 1 token.
+  //  - No double charge: the pair (seeker, provider) is charged
+  //    once, ever, however many jobs are revealed. The pair check
+  //    runs BEFORE the per-job cap, exactly as the demo store's
+  //    doReveal/exchangeNumbers return 'already' before 'full':
+  //    a repeat reveal is free even on a full job, and consumes
+  //    no cap slot. The @@unique([seekerId, providerId]) on
+  //    ContactReveal is the database backstop.
+  //  - Per-job cap is 3 charged reveals, as the demo store defines
+  //    it (job.revealCount >= 3). It counts ContactReveal rows
+  //    first attributed to this job; free repeats are not rows.
+  //  - The spend is the bookings-accept pattern: a conditional
+  //    updateMany (balance >= 1) inside the transaction. A wallet
+  //    that cannot cover the token matches nothing, the
+  //    transaction fails with a 400, and no reveal row is created
+  //    — the number stays hidden and nothing is charged.
+  //  - A suspended provider cannot reveal, as in the demo store.
+  async reveal(id: string, dto: RevealJobDto): Promise<ContactRevealEntity> {
+    const provider = await this.prisma.provider.findUnique({
+      where: { id: dto.providerId },
+      include: { user: { select: { status: true } } },
+    });
+    if (!provider) {
+      throw new NotFoundException(`Provider "${dto.providerId}" was not found.`);
+    }
+    if (provider.user.status !== 'ACTIVE') {
+      throw new ForbiddenException('This provider account is not active.');
+    }
+    const job = await this.prisma.job.findUnique({
+      where: { id },
+      include: { seeker: { select: { id: true, phone: true } } },
+    });
+    if (!job) {
+      throw new NotFoundException(`Job "${id}" was not found.`);
+    }
+    const pairWhere = {
+      seekerId_providerId: { seekerId: job.seekerId, providerId: dto.providerId },
+    };
+    const existing = await this.prisma.contactReveal.findUnique({ where: pairWhere });
+    if (existing) {
+      return toContactRevealEntity(
+        existing,
+        job.seeker.phone,
+        true,
+        await this.walletBalance(dto.providerId),
+      );
+    }
+    try {
+      const created = await this.prisma.$transaction(async (tx) => {
+        const revealedCount = await tx.contactReveal.count({ where: { jobId: id } });
+        if (revealedCount >= MAX_REVEALS_PER_JOB) {
+          throw new ConflictException(
+            `This job has already reached the maximum of ${MAX_REVEALS_PER_JOB} contact reveals.`,
+          );
+        }
+        const spent = await tx.providerTokenWallet.updateMany({
+          where: { providerId: dto.providerId, balance: { gte: REVEAL_TOKEN_COST } },
+          data: { balance: { decrement: REVEAL_TOKEN_COST } },
+        });
+        if (spent.count < 1) {
+          throw new BadRequestException(
+            `Insufficient coins. Revealing a contact costs ${REVEAL_TOKEN_COST} token.`,
+          );
+        }
+        return tx.contactReveal.create({
+          data: {
+            providerId: dto.providerId,
+            seekerId: job.seekerId,
+            jobId: id,
+            tokensCharged: REVEAL_TOKEN_COST,
+          },
+        });
+      });
+      return toContactRevealEntity(
+        created,
+        job.seeker.phone,
+        false,
+        await this.walletBalance(dto.providerId),
+      );
+    } catch (error) {
+      // A concurrent reveal for the same pair won the race and hit
+      // the unique pair constraint: the pair was charged once, so
+      // return that row free instead of surfacing a 500.
+      if (isUniqueConstraintError(error)) {
+        const raced = await this.prisma.contactReveal.findUnique({ where: pairWhere });
+        if (raced) {
+          return toContactRevealEntity(
+            raced,
+            job.seeker.phone,
+            true,
+            await this.walletBalance(dto.providerId),
+          );
+        }
+      }
+      throw error;
+    }
+  }
+
+  private async walletBalance(providerId: string): Promise<number | null> {
+    const wallet = await this.prisma.providerTokenWallet.findUnique({
+      where: { providerId },
+    });
+    return wallet?.balance ?? null;
+  }
+}
+
+// True when the error is a Prisma unique-constraint violation
+// (P2002), whether raised by the real client or surfaced as a
+// plain { code } object.
+function isUniqueConstraintError(error: unknown): boolean {
+  if (error instanceof Prisma.PrismaClientKnownRequestError) {
+    return error.code === 'P2002';
+  }
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'P2002'
+  );
 }

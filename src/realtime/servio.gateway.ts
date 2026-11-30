@@ -11,9 +11,8 @@ export class ServioGateway implements OnGatewayConnection {
   server!: Server;
 
   handleConnection(client: Socket): void {
-    const raw = client.handshake.query.userId;
-    const userId = Array.isArray(raw) ? raw[0] : raw;
-    if (typeof userId === 'string' && userId.length > 0) {
+    const userId = extractUserId(client);
+    if (userId) {
       void client.join(`user:${userId}`);
     }
   }
@@ -46,4 +45,26 @@ export class ServioGateway implements OnGatewayConnection {
   emitMessageCreated(otherUserId: string, message: unknown): void {
     this.server?.to(`user:${otherUserId}`).emit('message.created', message);
   }
+}
+
+// The user id a client connected with. Socket.io clients send it
+// either as handshake `auth` (the current socket.io-client pattern:
+// `io(url, { auth: { userId } })`) or as a handshake `query` string
+// (`io(url, { query: { userId } })`). Only `query` was read before,
+// so a client connecting with `auth` joined no room and every
+// targeted emit — bid.placed, booking.*, message.created — was
+// silently dropped for it, while the REST write still succeeded.
+// `auth` wins when both are present; an empty value joins nothing.
+function extractUserId(client: Socket): string | null {
+  const fromAuth = firstString((client.handshake.auth as Record<string, unknown> | undefined)?.userId);
+  if (fromAuth) return fromAuth;
+  const fromQuery = firstString(client.handshake.query.userId);
+  return fromQuery;
+}
+
+function firstString(raw: unknown): string | null {
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }

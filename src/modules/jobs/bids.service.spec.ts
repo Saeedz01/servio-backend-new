@@ -1,5 +1,6 @@
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { BidsService } from './bids.service.js';
+import type { ServioGateway } from '../../realtime/servio.gateway.js';
 import type { PrismaService } from '../../prisma/prisma.service.js';
 
 // A fake PrismaService: every database method is a vi.fn() the test
@@ -97,6 +98,43 @@ describe('BidsService', () => {
     expect(created.status).toBe('PENDING');
     expect(created.price).toBe(1200);
     expect(created.provider.name).toBe('Rafiq Ahmed');
+  });
+
+  it('create: emits bid.placed to the seeker room after the write, with the job id', async () => {
+    const prisma = makePrismaMock();
+    const gateway = { emitBidPlaced: vi.fn() };
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
+    prisma.job.findUnique.mockResolvedValue({ id: 'job-1', seekerId: 'seeker-1', status: 'PENDING' });
+    prisma.bid.findUnique.mockResolvedValue(null);
+    prisma.bid.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
+      bidRow({ price: data.price }),
+    );
+    const service = new BidsService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as ServioGateway,
+    );
+
+    const created = await service.create({ providerId: 'provider-1', jobId: 'job-1', price: 1200 });
+
+    expect(gateway.emitBidPlaced).toHaveBeenCalledTimes(1);
+    expect(gateway.emitBidPlaced).toHaveBeenCalledWith('seeker-1', created);
+    expect(created.jobId).toBe('job-1');
+  });
+
+  it('create: emits nothing when the bid is rejected', async () => {
+    const prisma = makePrismaMock();
+    const gateway = { emitBidPlaced: vi.fn() };
+    prisma.provider.findUnique.mockResolvedValue(null);
+    const service = new BidsService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as ServioGateway,
+    );
+
+    await expect(
+      service.create({ providerId: 'missing', jobId: 'job-1', price: 100 }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(gateway.emitBidPlaced).not.toHaveBeenCalled();
+    expect(prisma.bid.create).not.toHaveBeenCalled();
   });
 
   it('findAll: rejects an unknown job filter', async () => {

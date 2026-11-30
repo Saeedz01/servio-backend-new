@@ -3,6 +3,7 @@ import { createJobSchema, type CreateJobDto } from './dto/create-job.dto.js';
 import { updateJobSchema, type UpdateJobDto } from './dto/update-job.dto.js';
 import { listJobsSchema, type ListJobsQuery } from './dto/list-jobs.dto.js';
 import { awardJobSchema, type AwardJobDto } from './dto/award-job.dto.js';
+import { revealJobSchema, type RevealJobDto } from './dto/reveal-job.dto.js';
 import { JobsService } from './jobs.service.js';
 
 @Controller('jobs')
@@ -47,5 +48,10 @@ export class JobsController {
   @Post(':id/complete')
   complete(@Param('id') id: string) {
     return this.jobsService.complete(id);
+  }
+
+  @Post(':id/reveal')
+  reveal(@Param('id') id: string, @Body({ schema: revealJobSchema }) dto: RevealJobDto) {
+    return this.jobsService.reveal(id, dto);
   }
 }
