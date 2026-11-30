@@ -137,6 +137,52 @@ describe('BidsService', () => {
     expect(prisma.bid.create).not.toHaveBeenCalled();
   });
 
+  it('update: emits bid.updated to the seeker room after the write, with the job and bid ids', async () => {
+    const prisma = makePrismaMock();
+    const gateway = { emitBidPlaced: vi.fn(), emitBidUpdated: vi.fn() };
+    prisma.bid.findUnique.mockResolvedValue(bidRow());
+    prisma.bid.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
+      bidRow({ price: data.price }),
+    );
+    prisma.job.findUnique.mockResolvedValue({ id: 'job-1', seekerId: 'seeker-1' });
+    const service = new BidsService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as ServioGateway,
+    );
+
+    const updated = await service.update('bid-1', { price: 900 });
+
+    expect(updated.price).toBe(900);
+    expect(gateway.emitBidUpdated).toHaveBeenCalledTimes(1);
+    expect(gateway.emitBidUpdated).toHaveBeenCalledWith(
+      'seeker-1',
+      expect.objectContaining({ jobId: 'job-1', bidId: 'bid-1', id: 'bid-1', price: 900 }),
+    );
+    expect(gateway.emitBidPlaced).not.toHaveBeenCalled();
+  });
+
+  it('update: emits nothing when the bid is unknown or no longer pending', async () => {
+    const prisma = makePrismaMock();
+    const gateway = { emitBidPlaced: vi.fn(), emitBidUpdated: vi.fn() };
+    const service = new BidsService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as ServioGateway,
+    );
+
+    prisma.bid.findUnique.mockResolvedValue(null);
+    await expect(service.update('missing', { price: 900 })).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+
+    prisma.bid.findUnique.mockResolvedValue(bidRow({ status: 'ACCEPTED' }));
+    await expect(service.update('bid-1', { price: 900 })).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+
+    expect(gateway.emitBidUpdated).not.toHaveBeenCalled();
+    expect(prisma.bid.update).not.toHaveBeenCalled();
+  });
+
   it('findAll: rejects an unknown job filter', async () => {
     const prisma = makePrismaMock();
     prisma.job.findUnique.mockResolvedValue(null);

@@ -114,6 +114,20 @@ describe('ServioGateway', () => {
     expect(server.emit).not.toHaveBeenCalled();
   });
 
+  it('emitBidUpdated: goes only to the seeker room, as bid.updated, not bid.placed', () => {
+    const gateway = new ServioGateway();
+    const server = makeServerMock();
+    gateway.server = server as never;
+    const bid = { id: 'bid-1', bidId: 'bid-1', jobId: 'job-1', providerId: 'provider-1', status: 'PENDING' };
+
+    gateway.emitBidUpdated('seeker-1', bid);
+
+    expect(server.calls).toEqual([
+      { room: 'user:seeker-1', event: 'bid.updated', payload: bid },
+    ]);
+    expect(server.emit).not.toHaveBeenCalled();
+  });
+
   it('emitMessageCreated: goes only to the other party room', () => {
     const gateway = new ServioGateway();
     const server = makeServerMock();

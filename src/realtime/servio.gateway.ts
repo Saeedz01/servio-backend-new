@@ -27,6 +27,13 @@ export class ServioGateway implements OnGatewayConnection {
     this.server?.to(`user:${seekerUserId}`).emit('bid.placed', bid);
   }
 
+  // An edited bid goes to the same seeker room as a new bid, under
+  // its own event name so the client can tell an update from a
+  // placement. The payload is the updated bid, as for bid.placed.
+  emitBidUpdated(seekerUserId: string, bid: unknown): void {
+    this.server?.to(`user:${seekerUserId}`).emit('bid.updated', bid);
+  }
+
   emitBookingRequested(seekerUserId: string, providerUserId: string, booking: unknown): void {
     this.server?.to(`user:${seekerUserId}`).emit('booking.requested', booking);
     this.server?.to(`user:${providerUserId}`).emit('booking.requested', booking);

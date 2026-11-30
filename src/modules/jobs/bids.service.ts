@@ -81,7 +81,12 @@ export class BidsService {
     return toBidEntity(bid);
   }
 
-  // Edit a bid while it is still pending.
+  // Edit a bid while it is still pending. After the database write
+  // succeeds, the seeker is told live, in the same room and with
+  // the same bid shape as a new bid, so the seeker sees the edit
+  // without refreshing. A failed edit throws before this point
+  // and emits nothing. The payload carries `bidId` alongside the
+  // bid's own `id`, so the client can match it by either name.
   async update(id: string, dto: UpdateBidDto): Promise<BidEntity> {
     const existing = await this.findOne(id);
     if (existing.status !== 'PENDING') {
@@ -92,7 +97,12 @@ export class BidsService {
       data: { ...dto },
       include: bidInclude,
     });
-    return toBidEntity(bid);
+    const entity = toBidEntity(bid);
+    const job = await this.prisma.job.findUnique({ where: { id: entity.jobId } });
+    if (job) {
+      this.gateway?.emitBidUpdated(job.seekerId, { ...entity, bidId: entity.id });
+    }
+    return entity;
   }
 
   async withdraw(id: string): Promise<BidEntity> {
