@@ -123,7 +123,10 @@ describe('JobsService', () => {
 
   it('findAll: with providerId, only returns jobs in categories the provider offers', async () => {
     const prisma = makePrismaMock();
-    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
+    prisma.provider.findUnique.mockResolvedValue({
+      id: 'provider-1',
+      user: { status: 'ACTIVE' },
+    });
     prisma.service.findMany.mockResolvedValue([{ categoryId: 'cat-1' }]);
     prisma.job.findMany.mockResolvedValue([jobRow()]);
     const service = new JobsService(prisma as unknown as PrismaService);
@@ -137,13 +140,39 @@ describe('JobsService', () => {
 
   it('findAll: with providerId, returns nothing when the provider has no services', async () => {
     const prisma = makePrismaMock();
-    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
+    prisma.provider.findUnique.mockResolvedValue({
+      id: 'provider-1',
+      user: { status: 'ACTIVE' },
+    });
     prisma.service.findMany.mockResolvedValue([]);
     const service = new JobsService(prisma as unknown as PrismaService);
 
     const jobs = await service.findAll({ providerId: 'provider-1' });
 
     expect(jobs).toEqual([]);
+    expect(prisma.job.findMany).not.toHaveBeenCalled();
+  });
+
+  it('findAll: with providerId, a SUSPENDED provider gets an empty feed and no job query runs', async () => {
+    const prisma = makePrismaMock();
+    prisma.provider.findUnique.mockResolvedValue({
+      id: 'provider-1',
+      user: { status: 'SUSPENDED' },
+    });
+    prisma.service.findMany.mockResolvedValue([{ categoryId: 'cat-1' }]);
+    const service = new JobsService(prisma as unknown as PrismaService);
+
+    // The other filters are irrelevant once the provider is
+    // suspended: the feed is empty whatever they say.
+    const jobs = await service.findAll({
+      providerId: 'provider-1',
+      categoryId: 'cat-1',
+      q: 'fan',
+      status: 'PENDING',
+    });
+
+    expect(jobs).toEqual([]);
+    expect(prisma.service.findMany).not.toHaveBeenCalled();
     expect(prisma.job.findMany).not.toHaveBeenCalled();
   });
 
@@ -156,7 +185,10 @@ describe('JobsService', () => {
       NotFoundException,
     );
 
-    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
+    prisma.provider.findUnique.mockResolvedValue({
+      id: 'provider-1',
+      user: { status: 'ACTIVE' },
+    });
     prisma.service.findMany.mockResolvedValue([{ categoryId: 'cat-1' }]);
     const jobs = await service.findAll({ providerId: 'provider-1', categoryId: 'cat-2' });
     expect(jobs).toEqual([]);

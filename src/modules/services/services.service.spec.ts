@@ -99,6 +99,56 @@ describe('ServicesService', () => {
     await expect(service.findOne('missing')).rejects.toBeInstanceOf(NotFoundException);
   });
 
+  it('findOne: returns a service whose provider user is ACTIVE, with the pre-existing shape', async () => {
+    const prisma = makePrismaMock();
+    prisma.service.findUnique.mockResolvedValue({
+      ...serviceRow(),
+      provider: { user: { status: 'ACTIVE' } },
+    });
+    const service = new ServicesService(prisma as unknown as PrismaService);
+
+    const found = await service.findOne('service-1');
+
+    expect(found.id).toBe('service-1');
+    // The status-check join is stripped: no provider summary is
+    // added to the shape findOne returned before.
+    expect(found.provider).toBeUndefined();
+    const findArg = prisma.service.findUnique.mock.calls[0][0] as Record<string, unknown>;
+    expect(findArg.include).toEqual({
+      provider: { include: { user: { select: { status: true } } } },
+    });
+  });
+
+  it('findOne: a service whose provider user is SUSPENDED reads as not found', async () => {
+    const prisma = makePrismaMock();
+    prisma.service.findUnique.mockResolvedValue({
+      ...serviceRow(),
+      provider: { user: { status: 'SUSPENDED' } },
+    });
+    const service = new ServicesService(prisma as unknown as PrismaService);
+
+    await expect(service.findOne('service-1')).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('update and remove: a suspended provider service can still be edited and deleted', async () => {
+    const prisma = makePrismaMock();
+    prisma.service.findUnique.mockResolvedValue(serviceRow());
+    prisma.service.update.mockResolvedValue(serviceRow({ title: 'Edited' }));
+    prisma.service.delete.mockResolvedValue(serviceRow());
+    const service = new ServicesService(prisma as unknown as PrismaService);
+
+    const updated = await service.update('service-1', { title: 'Edited' });
+    expect(updated.title).toBe('Edited');
+    // The internal existence check does not apply the
+    // seeker-visibility rule, so it needs no provider join.
+    const updateFindArg = prisma.service.findUnique.mock.calls[0][0] as Record<string, unknown>;
+    expect(updateFindArg.include).toBeUndefined();
+
+    const removed = await service.remove('service-1');
+    expect(removed.id).toBe('service-1');
+    expect(prisma.service.delete).toHaveBeenCalledWith({ where: { id: 'service-1' } });
+  });
+
   it('findAll: passes the filters to the database', async () => {
     const prisma = makePrismaMock();
     prisma.service.findMany.mockResolvedValue([serviceRow()]);
@@ -110,5 +160,72 @@ describe('ServicesService', () => {
     const where = prisma.service.findMany.mock.calls[0][0].where as Record<string, unknown>;
     expect(where.providerId).toBe('provider-1');
     expect(where.status).toBe('ACTIVE');
+  });
+
+  it('findAll: excludes services whose provider user is not ACTIVE, via a relation filter', async () => {
+    const prisma = makePrismaMock();
+    prisma.service.findMany.mockResolvedValue([]);
+    const service = new ServicesService(prisma as unknown as PrismaService);
+
+    await service.findAll({ status: 'ACTIVE' });
+
+    const where = prisma.service.findMany.mock.calls[0][0].where as Record<string, unknown>;
+    expect(where.provider).toEqual({ is: { user: { is: { status: 'ACTIVE' } } } });
+    expect(where.status).toBe('ACTIVE');
+  });
+
+  it('findAll: provider summary carries the provider user status', async () => {
+    const prisma = makePrismaMock();
+    prisma.service.findMany.mockResolvedValue([
+      serviceRow({
+        provider: {
+          id: 'provider-1',
+          userId: 'user-1',
+          profilePic: null,
+          user: { id: 'user-1', name: 'Karigar', phone: '03001234567', status: 'ACTIVE' },
+        },
+      }),
+    ]);
+    const service = new ServicesService(prisma as unknown as PrismaService);
+
+    const found = await service.findAll({});
+
+    expect(found[0].provider).toEqual({
+      id: 'provider-1',
+      userId: 'user-1',
+      name: 'Karigar',
+      phone: '03001234567',
+      status: 'ACTIVE',
+      profilePic: null,
+    });
+    const findArg = prisma.service.findMany.mock.calls[0][0] as Record<string, unknown>;
+    expect(findArg.include).toEqual({
+      provider: {
+        include: { user: { select: { id: true, name: true, phone: true, status: true } } },
+      },
+    });
+  });
+
+  it('findAll: mapper passes through a SUSPENDED status from a mocked row', async () => {
+    const prisma = makePrismaMock();
+    // The mock bypasses the real relation filter, which would
+    // exclude a SUSPENDED provider; this asserts only that the
+    // mapper passes the status value through unchanged.
+    prisma.service.findMany.mockResolvedValue([
+      serviceRow({
+        provider: {
+          id: 'provider-1',
+          userId: 'user-1',
+          profilePic: null,
+          user: { id: 'user-1', name: 'Karigar', phone: '03001234567', status: 'SUSPENDED' },
+        },
+      }),
+    ]);
+    const service = new ServicesService(prisma as unknown as PrismaService);
+
+    const found = await service.findAll({});
+
+    expect(found[0].provider?.status).toBe('SUSPENDED');
+    expect(found[0].provider?.phone).toBe('03001234567');
   });
 });

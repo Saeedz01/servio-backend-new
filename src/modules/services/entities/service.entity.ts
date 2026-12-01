@@ -1,4 +1,4 @@
-import type { PriceUnit, Service, ServiceStatus } from '@prisma/client';
+import type { PriceUnit, Service, ServiceStatus, UserStatus } from '@prisma/client';
 
 // Optional provider identity joined on list reads so seekers can map
 // ACTIVE services to a karigar without a separate providers API.
@@ -7,6 +7,7 @@ export interface ServiceProviderSummary {
   userId: string;
   name: string;
   phone: string;
+  status: UserStatus;
   profilePic?: string | null;
 }
 
@@ -41,7 +42,7 @@ type ServiceWithOptionalProvider = Service & {
     id: string;
     userId: string;
     profilePic: string | null;
-    user: { id: string; name: string; phone: string };
+    user: { id: string; name: string; phone: string; status: UserStatus };
   };
 };
 
@@ -75,6 +76,7 @@ export function toServiceEntity(service: ServiceWithOptionalProvider): ServiceEn
       userId: service.provider.userId,
       name: service.provider.user.name,
       phone: service.provider.user.phone,
+      status: service.provider.user.status,
       profilePic: service.provider.profilePic,
     };
   }

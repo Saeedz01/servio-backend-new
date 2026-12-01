@@ -63,6 +63,12 @@ export class ServicesService {
     return toServiceEntity(service);
   }
 
+  // Seeker-facing list: services of suspended providers are
+  // invisible here. The relation filter excludes every service
+  // whose provider's linked user is not ACTIVE, on top of the
+  // caller's own filters — the provider phone in the joined
+  // provider summary is left exactly as it is (masking it is an
+  // open decision for Saeed; see the batch report).
   async findAll(query: ListServicesQuery): Promise<ServiceEntity[]> {
     const services = await this.prisma.service.findMany({
       where: {
@@ -70,11 +76,12 @@ export class ServicesService {
         categoryId: query.categoryId,
         serviceAreaId: query.serviceAreaId,
         status: query.status,
+        provider: { is: { user: { is: { status: 'ACTIVE' } } } },
       },
       include: {
         provider: {
           include: {
-            user: { select: { id: true, name: true, phone: true } },
+            user: { select: { id: true, name: true, phone: true, status: true } },
           },
         },
       },
@@ -83,7 +90,29 @@ export class ServicesService {
     return services.map(toServiceEntity);
   }
 
+  // Seeker-facing read: a service whose provider's linked user is
+  // not ACTIVE reads as not found (the same 404 shape as a missing
+  // service). The provider user is joined for the status check
+  // only and is stripped before the entity is built, so the
+  // returned shape is unchanged from before (no provider summary
+  // is added here, and the phone handling is untouched).
   async findOne(id: string): Promise<ServiceEntity> {
+    const service = await this.prisma.service.findUnique({
+      where: { id },
+      include: { provider: { include: { user: { select: { status: true } } } } },
+    });
+    if (!service || service.provider.user.status !== 'ACTIVE') {
+      throw new NotFoundException(`Service "${id}" was not found.`);
+    }
+    const { provider: _provider, ...row } = service;
+    return toServiceEntity(row);
+  }
+
+  // Existence check for update/remove, without the seeker-visibility
+  // rule in findOne: suspending a provider hides their services
+  // from seekers, it must not lock the provider (or an admin) out
+  // of editing or deleting them.
+  private async findExisting(id: string): Promise<ServiceEntity> {
     const service = await this.prisma.service.findUnique({ where: { id } });
     if (!service) {
       throw new NotFoundException(`Service "${id}" was not found.`);
@@ -92,7 +121,7 @@ export class ServicesService {
   }
 
   async update(id: string, dto: UpdateServiceDto): Promise<ServiceEntity> {
-    await this.findOne(id);
+    await this.findExisting(id);
     if (dto.categoryId) {
       const category = await this.prisma.serviceCategory.findUnique({
         where: { id: dto.categoryId },
@@ -117,7 +146,7 @@ export class ServicesService {
   }
 
   async remove(id: string): Promise<ServiceEntity> {
-    const service = await this.findOne(id);
+    const service = await this.findExisting(id);
     await this.prisma.service.delete({ where: { id } });
     return service;
   }

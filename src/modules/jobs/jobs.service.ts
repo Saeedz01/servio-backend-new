@@ -87,13 +87,24 @@ export class JobsService {
   async findAll(query: ListJobsQuery): Promise<JobEntity[]> {
     // The relevance filter: a provider only sees jobs in categories
     // they offer services in. A provider with no services sees none.
+    // A suspended provider sees none either: their user status is
+    // not ACTIVE, so they are treated as having no relevant
+    // categories and the feed is empty, without touching the
+    // seekerId / categoryId / status / q behaviour. No service
+    // status filter is added here on purpose: DRAFT and INACTIVE
+    // services still counting toward relevance is pre-existing
+    // behaviour, left as it is.
     let categoryFilter: string | { in: string[] } | undefined = query.categoryId;
     if (query.providerId) {
       const provider = await this.prisma.provider.findUnique({
         where: { id: query.providerId },
+        include: { user: { select: { status: true } } },
       });
       if (!provider) {
         throw new NotFoundException(`Provider "${query.providerId}" was not found.`);
+      }
+      if (provider.user.status !== 'ACTIVE') {
+        return [];
       }
       const services = await this.prisma.service.findMany({
         where: { providerId: query.providerId },

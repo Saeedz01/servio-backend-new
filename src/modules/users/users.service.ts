@@ -1,4 +1,10 @@
-import { ConflictException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 import { PrismaService } from '../../prisma/prisma.service.js';
@@ -84,13 +90,37 @@ export class UsersService {
 
   async update(id: string, dto: UpdateUserDto): Promise<UserEntity> {
     await this.findOne(id);
+    const { profilePic, password, actorId, ...rest } = dto;
+    // Status-change guard. The target check above runs first, so an
+    // unknown target is a 404 as before; this guard then runs before
+    // any write, and a rejected change writes nothing. A request
+    // that does not change `status` is unaffected: no actorId is
+    // needed for ordinary profile edits.
+    //
+    // CAVEAT — id-based identity, NOT authentication: there is no
+    // auth layer (no JWT, no guard) anywhere in this backend, so
+    // `actorId` is whatever the caller claims. Anyone who knows an
+    // admin's id (or the target's own id) can pass this check. Real
+    // ownership needs an auth layer that derives the caller from a
+    // verified token instead of trusting a body field; until then
+    // this guard only stops casual / accidental status changes,
+    // such as the frontend sending a status toggle without an
+    // actor. `actorId` is never written to the database.
+    if (rest.status !== undefined) {
+      if (!actorId) {
+        throw new ForbiddenException('actorId is required to change a user status.');
+      }
+      const actor = await this.findOne(actorId);
+      if (actorId !== id && actor.role !== 'admin') {
+        throw new ForbiddenException('Only the user themselves or an admin can change a status.');
+      }
+    }
     if (dto.phone) {
       const clash = await this.prisma.user.findUnique({ where: { phone: dto.phone } });
       if (clash && clash.id !== id) {
         throw new ConflictException('A user with this phone number already exists.');
       }
     }
-    const { profilePic, password, ...rest } = dto;
     const data: Prisma.UserUpdateInput = { ...rest };
     if (password) {
       data.password = await bcrypt.hash(password, 10);

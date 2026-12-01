@@ -1,6 +1,12 @@
-import { ConflictException, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import * as bcrypt from 'bcryptjs';
 import { UsersService } from './users.service.js';
+import { updateUserSchema } from './dto/update-user.dto.js';
 import type { PrismaService } from '../../prisma/prisma.service.js';
 
 // A fake PrismaService: every database method is a vi.fn() the test
@@ -123,5 +129,146 @@ describe('UsersService', () => {
     await expect(service.update('user-1', { phone: '0300-3333333' })).rejects.toBeInstanceOf(
       ConflictException,
     );
+  });
+
+  // Status-change guard: `actorId` is the caller-supplied identity
+  // (there is no auth layer yet). The lookup below answers by id,
+  // so the guard's presence / existence / authorisation checks can
+  // be exercised without sequencing mockResolvedValueOnce calls:
+  // target, actor and final re-read all go through findUnique.
+  function guardPrismaMock() {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockImplementation(
+      async ({ where }: { where: { id?: string; phone?: string } }) => {
+        if (where.id === 'admin-1') {
+          return userRow({
+            id: 'admin-1',
+            role: { id: 'role-admin', role: 'admin', status: 'ACTIVE' },
+          });
+        }
+        if (where.id === 'user-1') return userRow();
+        if (where.id === 'user-2') return userRow({ id: 'user-2' });
+        return null;
+      },
+    );
+    prisma.user.update.mockImplementation(
+      async ({ data }: { data: Record<string, unknown> }) => userRow({ ...data }),
+    );
+    return prisma;
+  }
+
+  it('update: self-toggling ACTIVE to SUSPENDED succeeds and writes the status', async () => {
+    const prisma = guardPrismaMock();
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    await service.update('user-1', { status: 'SUSPENDED', actorId: 'user-1' });
+
+    expect(prisma.user.update).toHaveBeenCalledOnce();
+    const updateArg = prisma.user.update.mock.calls[0][0] as {
+      data: Record<string, unknown>;
+    };
+    expect(updateArg.data.status).toBe('SUSPENDED');
+    expect(updateArg.data).not.toHaveProperty('actorId');
+  });
+
+  it('update: self-toggling SUSPENDED back to ACTIVE succeeds', async () => {
+    const prisma = guardPrismaMock();
+    prisma.user.findUnique.mockImplementation(
+      async ({ where }: { where: { id?: string; phone?: string } }) => {
+        if (where.id === 'user-1') return userRow({ status: 'SUSPENDED' });
+        return null;
+      },
+    );
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    await service.update('user-1', { status: 'ACTIVE', actorId: 'user-1' });
+
+    expect(prisma.user.update).toHaveBeenCalledOnce();
+    const updateArg = prisma.user.update.mock.calls[0][0] as {
+      data: Record<string, unknown>;
+    };
+    expect(updateArg.data.status).toBe('ACTIVE');
+  });
+
+  it('update: an admin toggling anyone else succeeds', async () => {
+    const prisma = guardPrismaMock();
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    await service.update('user-1', { status: 'SUSPENDED', actorId: 'admin-1' });
+
+    expect(prisma.user.update).toHaveBeenCalledOnce();
+    const updateArg = prisma.user.update.mock.calls[0][0] as {
+      data: Record<string, unknown>;
+    };
+    expect(updateArg.data.status).toBe('SUSPENDED');
+  });
+
+  it('update: another non-admin user toggling someone else is forbidden and writes nothing', async () => {
+    const prisma = guardPrismaMock();
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    await expect(
+      service.update('user-1', { status: 'SUSPENDED', actorId: 'user-2' }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('update: a status change without actorId is forbidden and writes nothing', async () => {
+    const prisma = guardPrismaMock();
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    await expect(service.update('user-1', { status: 'SUSPENDED' })).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('update: a status change naming an unknown actor is a 404 and writes nothing', async () => {
+    const prisma = guardPrismaMock();
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    await expect(
+      service.update('user-1', { status: 'SUSPENDED', actorId: 'missing-actor' }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('update: a status change for an unknown target is a 404 and writes nothing', async () => {
+    const prisma = guardPrismaMock();
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    await expect(
+      service.update('missing', { status: 'SUSPENDED', actorId: 'admin-1' }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('update: a non-status update without actorId still works and never writes actorId', async () => {
+    const prisma = guardPrismaMock();
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    await service.update('user-1', { name: 'New Name' });
+
+    expect(prisma.user.update).toHaveBeenCalledOnce();
+    const updateArg = prisma.user.update.mock.calls[0][0] as {
+      data: Record<string, unknown>;
+    };
+    expect(updateArg.data.name).toBe('New Name');
+    expect(updateArg.data).not.toHaveProperty('status');
+    expect(updateArg.data).not.toHaveProperty('actorId');
+  });
+
+  it('updateUserSchema: an invalid status is rejected, actorId must be a UUID when present', () => {
+    expect(updateUserSchema.safeParse({ status: 'BANNED' }).success).toBe(false);
+    expect(updateUserSchema.safeParse({ status: 'SUSPENDED', actorId: 'not-a-uuid' }).success).toBe(
+      false,
+    );
+    expect(
+      updateUserSchema.safeParse({
+        status: 'SUSPENDED',
+        actorId: '11111111-1111-4111-8111-111111111111',
+      }).success,
+    ).toBe(true);
+    expect(updateUserSchema.safeParse({ name: 'New Name' }).success).toBe(true);
   });
 });
