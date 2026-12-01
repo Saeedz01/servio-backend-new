@@ -2,6 +2,7 @@ import { Body, Controller, Delete, Get, Param, Patch, Post, Query } from '@nestj
 import { createJobSchema, type CreateJobDto } from './dto/create-job.dto.js';
 import { updateJobSchema, type UpdateJobDto } from './dto/update-job.dto.js';
 import { listJobsSchema, type ListJobsQuery } from './dto/list-jobs.dto.js';
+import { deleteJobSchema, type DeleteJobQuery } from './dto/delete-job.dto.js';
 import { awardJobSchema, type AwardJobDto } from './dto/award-job.dto.js';
 import { revealJobSchema, type RevealJobDto } from './dto/reveal-job.dto.js';
 import { JobsService } from './jobs.service.js';
@@ -31,8 +32,11 @@ export class JobsController {
   }
 
   @Delete(':id')
-  remove(@Param('id') id: string) {
-    return this.jobsService.remove(id);
+  remove(
+    @Param('id') id: string,
+    @Query({ schema: deleteJobSchema }) query: DeleteJobQuery,
+  ) {
+    return this.jobsService.remove(id, query.seekerId);
   }
 
   @Post(':id/award')

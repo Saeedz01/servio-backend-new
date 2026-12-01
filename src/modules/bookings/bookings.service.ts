@@ -59,6 +59,14 @@ export class BookingsService {
     }
     const service = await this.prisma.service.findUnique({ where: { id: dto.serviceId } });
     if (!service) throw new NotFoundException(`Service "${dto.serviceId}" was not found.`);
+    // The request form only lists ACTIVE services, but that is UI
+    // enforcement only: a DRAFT or INACTIVE service must not be
+    // bookable by sending its UUID directly.
+    if (service.status !== 'ACTIVE') {
+      throw new BadRequestException(
+        `Service "${dto.serviceId}" is ${service.status} and cannot be booked. Only ACTIVE services can be booked.`,
+      );
+    }
 
     const row = await this.prisma.booking.create({
       data: {

@@ -7,6 +7,7 @@ import {
 import { BookingsService } from './bookings.service.js';
 import type { PrismaService } from '../../prisma/prisma.service.js';
 import type { ServioGateway } from '../../realtime/servio.gateway.js';
+import { createBookingSchema } from './dto/create-booking.dto.js';
 import { MASKED_PHONE } from './entities/booking.entity.js';
 
 // A fake PrismaService: every database method is a vi.fn() the test
@@ -75,7 +76,7 @@ describe('BookingsService', () => {
     const prisma = makePrismaMock();
     const gateway = makeGatewayMock();
     prisma.user.findUnique.mockResolvedValue(seekerUser());
-    prisma.service.findUnique.mockResolvedValue({ id: 'service-1' });
+    prisma.service.findUnique.mockResolvedValue({ id: 'service-1', status: 'ACTIVE' });
     prisma.booking.create.mockResolvedValue(bookingRow());
     const service = new BookingsService(
       prisma as unknown as PrismaService,
@@ -98,6 +99,30 @@ describe('BookingsService', () => {
       'provider-user-1',
       created,
     );
+  });
+
+  it('create: rejects a service that is not ACTIVE', async () => {
+    const prisma = makePrismaMock();
+    const gateway = makeGatewayMock();
+    prisma.user.findUnique.mockResolvedValue(seekerUser());
+    const service = new BookingsService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as ServioGateway,
+    );
+    const dto = {
+      seekerId: 'seeker-1',
+      serviceId: 'service-1',
+      address: 'Depalpur',
+      neededAt: new Date(Date.now() + 3600_000),
+    };
+
+    for (const status of ['DRAFT', 'INACTIVE']) {
+      prisma.service.findUnique.mockResolvedValue({ id: 'service-1', status });
+      await expect(service.create(dto)).rejects.toBeInstanceOf(BadRequestException);
+    }
+
+    expect(prisma.booking.create).not.toHaveBeenCalled();
+    expect(gateway.emitBookingRequested).not.toHaveBeenCalled();
   });
 
   it('accept: spends 1 token atomically, unlocks, and creates the conversation', async () => {
@@ -211,5 +236,55 @@ describe('BookingsService', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].seeker?.phone).toBe(MASKED_PHONE);
     expect(rows[0].service?.providerPhone).toBe(MASKED_PHONE);
+  });
+
+  it('createBookingSchema: rejects a past neededAt and over-long address/note, with field messages', () => {
+    // Real UUIDs: the schema validates id formats, unlike the
+    // service-level tests above, which bypass the Zod pipe.
+    // neededAt arrives as an ISO string from the form, as here.
+    const valid = {
+      seekerId: '11111111-1111-4111-8111-111111111111',
+      serviceId: '22222222-2222-4222-8222-222222222222',
+      address: 'Depalpur',
+      neededAt: new Date(Date.now() + 3600_000).toISOString(),
+    };
+    expect(createBookingSchema.safeParse(valid).success).toBe(true);
+    expect(
+      createBookingSchema.safeParse({ ...valid, address: 'x'.repeat(200) }).success,
+    ).toBe(true);
+    expect(
+      createBookingSchema.safeParse({ ...valid, note: 'x'.repeat(500) }).success,
+    ).toBe(true);
+    expect(createBookingSchema.safeParse({ ...valid, address: '   ' }).success).toBe(false);
+    expect(
+      createBookingSchema.safeParse({ ...valid, seekerId: 'not-a-uuid' }).success,
+    ).toBe(false);
+
+    const past = createBookingSchema.safeParse({
+      ...valid,
+      neededAt: new Date(Date.now() - 3600_000).toISOString(),
+    });
+    expect(past.success).toBe(false);
+    if (!past.success) {
+      expect(past.error.issues.map((issue) => issue.message)).toContain(
+        'neededAt must be in the future.',
+      );
+    }
+
+    const longAddress = createBookingSchema.safeParse({ ...valid, address: 'x'.repeat(201) });
+    expect(longAddress.success).toBe(false);
+    if (!longAddress.success) {
+      expect(longAddress.error.issues.map((issue) => issue.message)).toContain(
+        'Address must be at most 200 characters.',
+      );
+    }
+
+    const longNote = createBookingSchema.safeParse({ ...valid, note: 'x'.repeat(501) });
+    expect(longNote.success).toBe(false);
+    if (!longNote.success) {
+      expect(longNote.error.issues.map((issue) => issue.message)).toContain(
+        'Note must be at most 500 characters.',
+      );
+    }
   });
 });

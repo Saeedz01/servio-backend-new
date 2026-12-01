@@ -43,6 +43,14 @@ export class ServioGateway implements OnGatewayConnection {
     this.server?.to(`user:${providerUserId}`).emit('job.awarded', job);
   }
 
+  // A deleted job goes only to the seeker who posted it, under its
+  // own event name so list views can drop it without a refresh.
+  // The payload is the pre-delete snapshot, as returned by
+  // DELETE /jobs/:id. It fires only after the delete has succeeded.
+  emitJobDeleted(seekerUserId: string, job: unknown): void {
+    this.server?.to(`user:${seekerUserId}`).emit('job.deleted', job);
+  }
+
   emitBookingRequested(seekerUserId: string, providerUserId: string, booking: unknown): void {
     this.server?.to(`user:${seekerUserId}`).emit('booking.requested', booking);
     this.server?.to(`user:${providerUserId}`).emit('booking.requested', booking);

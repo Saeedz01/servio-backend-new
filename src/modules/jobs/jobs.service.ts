@@ -108,11 +108,23 @@ export class JobsService {
       }
       categoryFilter = { in: offered };
     }
+    // Free-text search: a case-insensitive substring of the title
+    // or the description. A blank q is no filter at all. It composes
+    // with the other filters — every filter present must match.
+    const q = query.q?.trim();
     const jobs = await this.prisma.job.findMany({
       where: {
         seekerId: query.seekerId,
         categoryId: categoryFilter,
         status: query.status,
+        ...(q
+          ? {
+              OR: [
+                { title: { contains: q, mode: 'insensitive' } },
+                { description: { contains: q, mode: 'insensitive' } },
+              ],
+            }
+          : {}),
       },
       include: jobInclude,
       orderBy: { createdAt: 'desc' },
@@ -148,13 +160,29 @@ export class JobsService {
     return toJobEntity(job);
   }
 
-  async remove(id: string): Promise<JobEntity> {
+  // Delete a pending job, only by the seeker who posted it. The
+  // caller's seekerId arrives as a query parameter (there is no
+  // auth layer yet — see delete-job.dto.ts); a missing seekerId is
+  // a 400, a mismatch is a 403, and the ownership check runs
+  // before the PENDING check, so a non-owner learns nothing about
+  // the job's state. The bids on the job are deleted automatically
+  // by the database, the pre-delete snapshot is returned, and the
+  // seeker is told live with `job.deleted` after the delete
+  // succeeds.
+  async remove(id: string, seekerId: string): Promise<JobEntity> {
+    if (!seekerId) {
+      throw new BadRequestException('seekerId is required to delete a job.');
+    }
     const job = await this.findOne(id);
+    if (job.seekerId !== seekerId) {
+      throw new ForbiddenException('Only the seeker who posted a job can delete it.');
+    }
     if (job.status !== 'PENDING') {
       throw new ConflictException('Only a pending job can be deleted.');
     }
     // The bids on the job are deleted automatically by the database.
     await this.prisma.job.delete({ where: { id } });
+    this.gateway?.emitJobDeleted(job.seekerId, job);
     return job;
   }
 

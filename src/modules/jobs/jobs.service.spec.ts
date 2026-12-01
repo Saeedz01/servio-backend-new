@@ -1,6 +1,8 @@
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { JobsService } from './jobs.service.js';
 import type { PrismaService } from '../../prisma/prisma.service.js';
+import { deleteJobSchema } from './dto/delete-job.dto.js';
+import { listJobsSchema } from './dto/list-jobs.dto.js';
 import { MASKED_PHONE } from './entities/job.entity.js';
 
 // A fake PrismaService: every database method is a vi.fn() the test
@@ -158,6 +160,37 @@ describe('JobsService', () => {
     prisma.service.findMany.mockResolvedValue([{ categoryId: 'cat-1' }]);
     const jobs = await service.findAll({ providerId: 'provider-1', categoryId: 'cat-2' });
     expect(jobs).toEqual([]);
+  });
+
+  it('findAll: q matches the title or description, case-insensitively, alongside other filters', async () => {
+    const prisma = makePrismaMock();
+    prisma.job.findMany.mockResolvedValue([jobRow()]);
+    const service = new JobsService(prisma as unknown as PrismaService);
+
+    const jobs = await service.findAll({ q: 'FAN', seekerId: 'user-1', status: 'PENDING' });
+
+    expect(jobs).toHaveLength(1);
+    const where = prisma.job.findMany.mock.calls[0][0].where as Record<string, unknown>;
+    expect(where.seekerId).toBe('user-1');
+    expect(where.status).toBe('PENDING');
+    expect(where.OR).toEqual([
+      { title: { contains: 'FAN', mode: 'insensitive' } },
+      { description: { contains: 'FAN', mode: 'insensitive' } },
+    ]);
+  });
+
+  it('findAll: a blank or absent q adds no search filter', async () => {
+    const prisma = makePrismaMock();
+    prisma.job.findMany.mockResolvedValue([jobRow()]);
+    const service = new JobsService(prisma as unknown as PrismaService);
+
+    await service.findAll({ q: '   ' });
+    const blankWhere = prisma.job.findMany.mock.calls[0][0].where as Record<string, unknown>;
+    expect(blankWhere.OR).toBeUndefined();
+
+    await service.findAll({});
+    const plainWhere = prisma.job.findMany.mock.calls[1][0].where as Record<string, unknown>;
+    expect(plainWhere.OR).toBeUndefined();
   });
 
   it('update: rejects edits to a job that is no longer pending', async () => {
@@ -380,7 +413,71 @@ describe('JobsService', () => {
     prisma.job.findUnique.mockResolvedValue(jobRow({ status: 'AWARDED' }));
     const service = new JobsService(prisma as unknown as PrismaService);
 
-    await expect(service.remove('job-1')).rejects.toBeInstanceOf(ConflictException);
+    await expect(service.remove('job-1', 'user-1')).rejects.toBeInstanceOf(ConflictException);
+    expect(prisma.job.delete).not.toHaveBeenCalled();
+  });
+
+  it('remove: deletes a pending job, returns the pre-delete snapshot, and emits job.deleted', async () => {
+    const prisma = makePrismaMock();
+    const gateway = { emitJobDeleted: vi.fn() };
+    prisma.job.findUnique.mockResolvedValue(jobRow());
+    prisma.job.delete.mockResolvedValue(jobRow());
+    const service = new JobsService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as Parameters<typeof JobsService>[1],
+    );
+
+    const deleted = await service.remove('job-1', 'user-1');
+
+    expect(deleted.id).toBe('job-1');
+    expect(deleted.status).toBe('PENDING');
+    expect(prisma.job.delete).toHaveBeenCalledWith({ where: { id: 'job-1' } });
+    expect(gateway.emitJobDeleted).toHaveBeenCalledWith('user-1', deleted);
+  });
+
+  it('remove: rejects a missing job without deleting or emitting', async () => {
+    const prisma = makePrismaMock();
+    const gateway = { emitJobDeleted: vi.fn() };
+    prisma.job.findUnique.mockResolvedValue(null);
+    const service = new JobsService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as Parameters<typeof JobsService>[1],
+    );
+
+    await expect(service.remove('job-1', 'user-1')).rejects.toBeInstanceOf(NotFoundException);
+    expect(prisma.job.delete).not.toHaveBeenCalled();
+    expect(gateway.emitJobDeleted).not.toHaveBeenCalled();
+  });
+
+  it('remove: rejects a caller who did not post the job, before the pending check', async () => {
+    const prisma = makePrismaMock();
+    prisma.job.findUnique.mockResolvedValue(jobRow());
+    const service = new JobsService(prisma as unknown as PrismaService);
+
+    await expect(service.remove('job-1', 'other-seeker')).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    expect(prisma.job.delete).not.toHaveBeenCalled();
+
+    // Ownership wins even when the job is no longer pending: a
+    // non-owner gets a 403, never a 409 that reveals state.
+    prisma.job.findUnique.mockResolvedValue(jobRow({ status: 'AWARDED' }));
+    await expect(service.remove('job-1', 'other-seeker')).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    expect(prisma.job.delete).not.toHaveBeenCalled();
+  });
+
+  it('remove: rejects a missing seekerId without touching the database', async () => {
+    const prisma = makePrismaMock();
+    const service = new JobsService(prisma as unknown as PrismaService);
+
+    await expect(service.remove('job-1', undefined as unknown as string)).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    await expect(service.remove('job-1', '')).rejects.toBeInstanceOf(BadRequestException);
+    expect(prisma.job.findUnique).not.toHaveBeenCalled();
+    expect(prisma.job.delete).not.toHaveBeenCalled();
   });
 
   it('job responses: mask the seeker phone on create and findOne', async () => {
@@ -499,5 +596,23 @@ describe('JobsService', () => {
       ConflictException,
     );
     expect(prisma.providerTokenWallet.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('deleteJobSchema: seekerId is required and must be a UUID', () => {
+    expect(
+      deleteJobSchema.safeParse({ seekerId: '11111111-1111-4111-8111-111111111111' }).success,
+    ).toBe(true);
+    expect(deleteJobSchema.safeParse({}).success).toBe(false);
+    expect(deleteJobSchema.safeParse({ seekerId: 'not-a-uuid' }).success).toBe(false);
+  });
+
+  it('listJobsSchema: q is trimmed, bounded, and optional', () => {
+    const trimmed = listJobsSchema.safeParse({ q: '  fan  ' });
+    expect(trimmed.success).toBe(true);
+    if (trimmed.success) {
+      expect(trimmed.data.q).toBe('fan');
+    }
+    expect(listJobsSchema.safeParse({ q: 'x'.repeat(201) }).success).toBe(false);
+    expect(listJobsSchema.safeParse({}).success).toBe(true);
   });
 });
