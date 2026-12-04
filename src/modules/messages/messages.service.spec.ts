@@ -7,7 +7,7 @@ import type { ServioGateway } from '../../realtime/servio.gateway.js';
 // controls. No real database is touched.
 function makePrismaMock() {
   return {
-    user: { findUnique: vi.fn() },
+    user: { findUnique: vi.fn(), update: vi.fn() },
     provider: { findUnique: vi.fn() },
     conversation: { findMany: vi.fn(), findUnique: vi.fn() },
     message: { findMany: vi.fn(), create: vi.fn(), updateMany: vi.fn() },
@@ -28,7 +28,15 @@ function conversationRow(overrides: Record<string, unknown> = {}) {
     createdAt: new Date(),
     updatedAt: new Date(),
     booking: { id: 'booking-1', status: 'ACCEPTED', contactUnlocked: true },
-    seeker: { id: 'seeker-1', name: 'Ayesha' },
+    // The gate reads the seeker's suspension fields and role from
+    // the conversation load; nulls here mean "not suspended".
+    seeker: {
+      id: 'seeker-1',
+      name: 'Ayesha',
+      suspendedUntil: null,
+      lastStrikeResetAt: null,
+      role: { role: 'seeker' },
+    },
     provider: {
       id: 'provider-1',
       userId: 'provider-user-1',
@@ -159,6 +167,68 @@ describe('MessagesService', () => {
     expect(created.body).toBe('Hello');
     expect(created.sender?.name).toBe('Ayesha');
     expect(gateway.emitMessageCreated).toHaveBeenCalledWith('provider-user-1', created);
+  });
+
+  it('createMessage: a suspended seeker cannot send, but the provider can still reply and expiry reopens sending', async () => {
+    const prisma = makePrismaMock();
+    const gateway = makeGatewayMock();
+    const until = new Date(Date.now() + 60_000);
+    prisma.conversation.findUnique.mockResolvedValue(
+      conversationRow({
+        seeker: {
+          id: 'seeker-1',
+          name: 'Ayesha',
+          suspendedUntil: until,
+          lastStrikeResetAt: null,
+          role: { role: 'seeker' },
+        },
+      }),
+    );
+    const service = new MessagesService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as ServioGateway,
+    );
+
+    try {
+      await service.createMessage('conversation-1', { senderId: 'seeker-1', body: 'Hello' });
+      expect.unreachable('a suspended seeker should not send a message');
+    } catch (error) {
+      expect(error).toBeInstanceOf(ForbiddenException);
+      const response = (error as ForbiddenException).getResponse() as Record<string, unknown>;
+      expect(response.suspendedUntil).toBe(until.toISOString());
+    }
+    expect(prisma.message.create).not.toHaveBeenCalled();
+
+    // The provider party is never gated by the seeker's suspension.
+    prisma.message.create.mockResolvedValue(messageRow({ senderId: 'provider-user-1' }));
+    const reply = await service.createMessage('conversation-1', {
+      senderId: 'provider-user-1',
+      body: 'On my way',
+    });
+    expect(reply.body).toBe('Hello');
+
+    // After expiry the seeker can send again (the reset is persisted).
+    prisma.conversation.findUnique.mockResolvedValue(
+      conversationRow({
+        seeker: {
+          id: 'seeker-1',
+          name: 'Ayesha',
+          suspendedUntil: new Date(Date.now() - 1000),
+          lastStrikeResetAt: null,
+          role: { role: 'seeker' },
+        },
+      }),
+    );
+    prisma.message.create.mockResolvedValue(messageRow());
+    const sent = await service.createMessage('conversation-1', {
+      senderId: 'seeker-1',
+      body: 'Hello again',
+    });
+    expect(sent.body).toBe('Hello');
+    expect(prisma.user.update).toHaveBeenCalledWith({
+      where: { id: 'seeker-1' },
+      data: { suspendedUntil: null, lastStrikeResetAt: expect.any(Date) },
+    });
   });
 
   it('markRead: marks only the other party messages read, and rejects a non-party', async () => {

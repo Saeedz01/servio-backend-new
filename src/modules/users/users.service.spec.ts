@@ -114,6 +114,60 @@ describe('UsersService', () => {
     expect(loggedIn.providerId).toBeNull();
   });
 
+  it('login: a suspended seeker still logs in, with isSuspended and suspendedUntil in the response', async () => {
+    const prisma = makePrismaMock();
+    const hash = await bcrypt.hash('correct-password', 10);
+    const until = new Date(Date.now() + 60_000);
+    prisma.user.findUnique.mockResolvedValue(
+      userRow({
+        password: hash,
+        role: { id: 'role-seeker', role: 'seeker', status: 'ACTIVE' },
+        provider: null,
+        suspendedUntil: until,
+        lastStrikeResetAt: null,
+      }),
+    );
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    const loggedIn = await service.login({ phone: '0300-1111111', password: 'correct-password' });
+
+    expect(loggedIn.isSuspended).toBe(true);
+    expect(loggedIn.suspendedUntil).toEqual(until);
+    expect(loggedIn).not.toHaveProperty('lastStrikeResetAt');
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('login: an expired suspension is cleared at login, and a provider is never reported suspended', async () => {
+    const prisma = makePrismaMock();
+    const hash = await bcrypt.hash('correct-password', 10);
+    const expiredUntil = new Date(Date.now() - 1000);
+    prisma.user.update.mockResolvedValue({});
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    prisma.user.findUnique.mockResolvedValue(
+      userRow({
+        password: hash,
+        role: { id: 'role-seeker', role: 'seeker', status: 'ACTIVE' },
+        provider: null,
+        suspendedUntil: expiredUntil,
+        lastStrikeResetAt: null,
+      }),
+    );
+    const seeker = await service.login({ phone: '0300-1111111', password: 'correct-password' });
+    expect(seeker.isSuspended).toBe(false);
+    expect(seeker.suspendedUntil).toBeNull();
+    expect(prisma.user.update).toHaveBeenCalledWith({
+      where: { id: 'user-1' },
+      data: { suspendedUntil: null, lastStrikeResetAt: expiredUntil },
+    });
+
+    prisma.user.findUnique.mockResolvedValue(
+      userRow({ password: hash, suspendedUntil: new Date(Date.now() + 60_000) }),
+    );
+    const provider = await service.login({ phone: '0300-2222222', password: 'correct-password' });
+    expect(provider.isSuspended).toBe(false);
+  });
+
   it('update: rejects an unknown user and a phone taken by someone else', async () => {
     const prisma = makePrismaMock();
     prisma.user.findUnique.mockResolvedValue(null);

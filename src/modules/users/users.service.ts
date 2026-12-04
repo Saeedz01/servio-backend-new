@@ -3,6 +3,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -12,6 +13,7 @@ import type { CreateUserDto } from './dto/create-user.dto.js';
 import type { UpdateUserDto } from './dto/update-user.dto.js';
 import type { LoginDto } from './dto/login.dto.js';
 import { toUserEntity, type UserEntity } from './entities/user.entity.js';
+import { SuspensionService } from './suspension.service.js';
 
 // Always load the role and the provider row together with a user, so
 // the response can show the role name and the profile picture.
@@ -19,7 +21,18 @@ const userInclude = { role: true, provider: true } as const;
 
 @Injectable()
 export class UsersService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly suspension: SuspensionService;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() suspension?: SuspensionService,
+  ) {
+    // Optional so unit tests can construct the service with only
+    // the Prisma mock; in the app the module always provides the
+    // shared SuspensionService. The fallback uses the same Prisma
+    // client, so the strike logic is still the single shared one.
+    this.suspension = suspension ?? new SuspensionService(prisma);
+  }
 
   // Register a new user. The phone number must be unique. When the role
   // is "provider", a provider row is created in the same step.
@@ -56,7 +69,12 @@ export class UsersService {
   }
 
   // Phone + password login. Wrong phone or wrong password both give the
-  // same 401, so nobody can tell which part was wrong.
+  // same 401, so nobody can tell which part was wrong. Login is
+  // NEVER blocked by a strike suspension: after the credentials
+  // check, an expired suspension is cleared (so the response
+  // reports the fresh state) and the response carries isSuspended
+  // + suspendedUntil for the client to act on. Providers and
+  // admins always get isSuspended false (see toUserEntity).
   async login(dto: LoginDto): Promise<UserEntity> {
     const user = await this.prisma.user.findUnique({
       where: { phone: dto.phone },
@@ -69,7 +87,8 @@ export class UsersService {
     if (!passwordOk) {
       throw new UnauthorizedException('Invalid phone number or password.');
     }
-    return toUserEntity(user);
+    const current = await this.suspension.applyExpiryReset(user);
+    return toUserEntity({ ...user, suspendedUntil: current.suspendedUntil });
   }
 
   async findAll(): Promise<UserEntity[]> {

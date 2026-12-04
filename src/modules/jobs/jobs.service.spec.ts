@@ -9,7 +9,7 @@ import { MASKED_PHONE } from './entities/job.entity.js';
 // controls. No real database is touched.
 function makePrismaMock() {
   return {
-    user: { findUnique: vi.fn() },
+    user: { findUnique: vi.fn(), update: vi.fn() },
     provider: { findUnique: vi.fn() },
     service: { findMany: vi.fn() },
     serviceCategory: { findUnique: vi.fn() },
@@ -70,6 +70,8 @@ function seekerUser(role: string) {
     phone: '0300-1111111',
     password: 'hashed',
     roleId: 'role-seeker',
+    suspendedUntil: null,
+    lastStrikeResetAt: null,
     role: { id: 'role-seeker', role, status: 'ACTIVE' },
   };
 }
@@ -119,6 +121,34 @@ describe('JobsService', () => {
     expect(created.status).toBe('PENDING');
     expect(created.seeker.name).toBe('Ayesha');
     expect(created.category.slug).toBe('electrician');
+  });
+
+  it('create: a suspended seeker gets a 403 carrying suspendedUntil, and an expired suspension lets the job through', async () => {
+    const prisma = makePrismaMock();
+    const until = new Date(Date.now() + 60_000);
+    prisma.user.findUnique.mockResolvedValue({ ...seekerUser('seeker'), suspendedUntil: until });
+    const service = new JobsService(prisma as unknown as PrismaService);
+    const dto = { seekerId: 'user-1', categoryId: 'cat-1', title: 'Fix fan' };
+
+    try {
+      await service.create(dto);
+      expect.unreachable('a suspended seeker should not post a job');
+    } catch (error) {
+      expect(error).toBeInstanceOf(ForbiddenException);
+      const response = (error as ForbiddenException).getResponse() as Record<string, unknown>;
+      expect(response.suspendedUntil).toBe(until.toISOString());
+    }
+    expect(prisma.job.create).not.toHaveBeenCalled();
+
+    prisma.user.findUnique.mockResolvedValue({
+      ...seekerUser('seeker'),
+      suspendedUntil: new Date(Date.now() - 1000),
+    });
+    prisma.serviceCategory.findUnique.mockResolvedValue(categoryRow);
+    prisma.job.create.mockResolvedValue(jobRow());
+    const created = await service.create(dto);
+    expect(created.status).toBe('PENDING');
+    expect(prisma.user.update).toHaveBeenCalledTimes(1);
   });
 
   it('findAll: with providerId, only returns jobs in categories the provider offers', async () => {

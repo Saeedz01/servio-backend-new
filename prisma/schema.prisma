@@ -49,6 +49,25 @@ enum BookingStatus {
   COMPLETED
 }
 
+enum ReportReason {
+  INAPPROPRIATE_BEHAVIOR
+  FAKE_INFORMATION
+  ABUSIVE_LANGUAGE
+  FRAUD
+  OTHER
+}
+
+enum ReportStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum ReportTargetType {
+  SEEKER
+  SERVICE_REQUEST
+}
+
 model Role {
   id        String   @id @default(uuid()) @db.Uuid
   role      String   @unique
@@ -68,6 +87,16 @@ model User {
   roleId       String        @map("role_id") @db.Uuid
   role         Role          @relation(fields: [roleId], references: [id], onDelete: Restrict)
   status       UserStatus    @default(ACTIVE)
+  // Strike suspension window (see SuspensionService): set to
+  // now + 7 days when a seeker reaches 3 approved reports. This
+  // is separate from `status`: UserStatus.SUSPENDED is set only
+  // by the manual PATCH /users/:id toggle, never by strikes.
+  suspendedUntil   DateTime?     @map("suspended_until")
+  // Start of the current strike-counting window: when an expired
+  // suspension is cleared, this is set to the old suspendedUntil,
+  // so only reports approved after it count toward the next
+  // suspension. Null means "count every approved report".
+  lastStrikeResetAt DateTime?    @map("last_strike_reset_at")
   provider     Provider?
   jobs         Job[]
   bookings     Booking[]
@@ -76,6 +105,8 @@ model User {
   contactReveals ContactReveal[]
   reviews      Review[]
   helpfulVotes ReviewHelpfulVote[]
+  reportsFiledAgainst UserReport[] @relation("ReportsAgainst")
+  reportsReviewed     UserReport[] @relation("ReportsReviewed")
   createdAt    DateTime      @default(now()) @map("created_at")
   updatedAt    DateTime      @updatedAt @map("updated_at")
 
@@ -95,6 +126,7 @@ model Provider {
   conversations Conversation[]
   contactReveals ContactReveal[]
   reviews     Review[]
+  reportsFiled UserReport[] @relation("ReportsFiled")
   createdAt   DateTime             @default(now()) @map("created_at")
   updatedAt   DateTime             @updatedAt @map("updated_at")
 
@@ -201,6 +233,7 @@ model Booking {
   contactUnlocked Boolean       @default(false) @map("contact_unlocked")
   conversation    Conversation?
   reviews         Review[]
+  reports         UserReport[]
   createdAt       DateTime      @default(now()) @map("created_at")
   updatedAt       DateTime      @updatedAt @map("updated_at")
 
@@ -363,4 +396,42 @@ model ReviewHelpfulVote {
 
   @@unique([reviewId, seekerId])
   @@map("review_helpful_votes")
+}
+
+// A provider's report about a seeker, decided by an admin. Three
+// APPROVED reports suspend the seeker for 7 days (see
+// SuspensionService); there is no separate Strike table and no
+// strike counter column — strikes are counted from APPROVED rows
+// here, after the reported user's lastStrikeResetAt.
+//
+// reporterId is the PROVIDER row id (providers.id), matching
+// Bid.providerId, ContactReveal.providerId and Review.providerId;
+// reportedUserId is the seeker USER id. serviceRequestId is the
+// field name from the spec: it references the bookings table
+// (there is no separate ServiceRequest model — a service request
+// IS a Booking row), and is set only when targetType is
+// SERVICE_REQUEST. A report survives its booking being deleted
+// (SetNull), and survives its reviewer being deleted (SetNull).
+model UserReport {
+  id              String           @id @default(uuid()) @db.Uuid
+  reporterId      String           @map("reporter_id") @db.Uuid
+  reporter        Provider         @relation("ReportsFiled", fields: [reporterId], references: [id], onDelete: Cascade)
+  reportedUserId  String           @map("reported_user_id") @db.Uuid
+  reportedUser    User             @relation("ReportsAgainst", fields: [reportedUserId], references: [id], onDelete: Cascade)
+  reason          ReportReason
+  description     String
+  evidenceUrl     String?          @map("evidence_url")
+  status          ReportStatus     @default(PENDING)
+  reviewedBy      String?          @map("reviewed_by") @db.Uuid
+  reviewer        User?            @relation("ReportsReviewed", fields: [reviewedBy], references: [id], onDelete: SetNull)
+  reviewedAt      DateTime?        @map("reviewed_at")
+  targetType      ReportTargetType @default(SEEKER) @map("target_type")
+  serviceRequestId String?         @map("service_request_id") @db.Uuid
+  serviceRequest  Booking?         @relation(fields: [serviceRequestId], references: [id], onDelete: SetNull)
+  createdAt       DateTime         @default(now()) @map("created_at")
+  updatedAt       DateTime         @updatedAt @map("updated_at")
+
+  @@index([reportedUserId, status])
+  @@index([serviceRequestId])
+  @@map("user_reports")
 }

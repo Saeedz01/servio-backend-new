@@ -4,9 +4,11 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import { SuspensionService } from '../users/suspension.service.js';
 import type { CreateReviewDto } from './dto/create-review.dto.js';
 import type { HelpfulVoteDto } from './dto/helpful-vote.dto.js';
 import { toReviewEntity, type ReviewEntity } from './entities/review.entity.js';
@@ -19,7 +21,18 @@ const reviewInclude = {
 
 @Injectable()
 export class ReviewsService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly suspension: SuspensionService;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() suspension?: SuspensionService,
+  ) {
+    // Optional so unit tests can construct the service with only
+    // the Prisma mock; in the app the module always provides the
+    // shared SuspensionService. The fallback uses the same Prisma
+    // client, so the strike logic is still the single shared one.
+    this.suspension = suspension ?? new SuspensionService(prisma);
+  }
 
   // Create a review. Eligibility is enforced server-side, against
   // the actual status fields:
@@ -44,10 +57,18 @@ export class ReviewsService {
     if (!provider) {
       throw new NotFoundException(`Provider "${dto.providerId}" was not found.`);
     }
-    const seeker = await this.prisma.user.findUnique({ where: { id: dto.seekerId } });
+    const seeker = await this.prisma.user.findUnique({
+      where: { id: dto.seekerId },
+      include: { role: true },
+    });
     if (!seeker) {
       throw new NotFoundException(`User "${dto.seekerId}" was not found.`);
     }
+    // Strike suspension gate: an expired suspension is cleared
+    // first, then a seeker still inside the 7-day window is
+    // refused with the suspension end time in the 403 body.
+    const currentSeeker = await this.suspension.applyExpiryReset(seeker);
+    this.suspension.assertNotSuspended(currentSeeker, seeker.role.role);
     if (dto.bookingId) {
       await this.checkBookingEligibility(dto);
     } else if (dto.jobId) {

@@ -1,6 +1,7 @@
 import { ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { ServioGateway } from '../../realtime/servio.gateway.js';
+import { SuspensionService } from '../users/suspension.service.js';
 import type { ListConversationsQuery } from './dto/list-conversations.dto.js';
 import type { ListMessagesQuery } from './dto/list-messages.dto.js';
 import type { CreateMessageDto } from './dto/create-message.dto.js';
@@ -10,10 +11,21 @@ import { toMessageEntity, type MessageEntity } from './entities/message.entity.j
 
 // Always load the booking, the seeker, and the provider (with its
 // user) together with a conversation, so the response can show the
-// booking status and the other party's name.
+// booking status and the other party's name. The seeker's
+// suspension fields and role are loaded too, so the message gate
+// can tell a suspended seeker from the provider without a second
+// read; the entity mapper ignores the extra fields.
 const conversationInclude = {
   booking: { select: { id: true, status: true, contactUnlocked: true } },
-  seeker: { select: { id: true, name: true } },
+  seeker: {
+    select: {
+      id: true,
+      name: true,
+      suspendedUntil: true,
+      lastStrikeResetAt: true,
+      role: { select: { role: true } },
+    },
+  },
   provider: {
     select: {
       id: true,
@@ -29,10 +41,19 @@ const messageInclude = {
 
 @Injectable()
 export class MessagesService {
+  private readonly suspension: SuspensionService;
+
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly gateway?: ServioGateway,
-  ) {}
+    @Optional() suspension?: SuspensionService,
+  ) {
+    // Optional so unit tests can construct the service with only
+    // the Prisma mock; in the app the module always provides the
+    // shared SuspensionService. The fallback uses the same Prisma
+    // client, so the strike logic is still the single shared one.
+    this.suspension = suspension ?? new SuspensionService(prisma);
+  }
 
   async findAll(query: ListConversationsQuery): Promise<ConversationEntity[]> {
     const user = await this.prisma.user.findUnique({ where: { id: query.userId } });
@@ -69,9 +90,17 @@ export class MessagesService {
   // The gate: only a party to the conversation may write, and a
   // booking conversation only once its booking's contact has been
   // unlocked (accept). A job conversation has no booking — the
-  // award unlocked it — so the gate never locks it.
+  // award unlocked it — so the gate never locks it. A seeker
+  // inside a strike suspension may not send (403, with the
+  // suspension end time), after an expired suspension is cleared;
+  // the provider party is NEVER gated by this rule, so a suspended
+  // seeker cannot silence the provider's replies.
   async createMessage(id: string, dto: CreateMessageDto): Promise<MessageEntity> {
     const conversation = await this.loadConversationForParty(id, dto.senderId);
+    if (dto.senderId === conversation.seekerId) {
+      const currentSeeker = await this.suspension.applyExpiryReset(conversation.seeker);
+      this.suspension.assertNotSuspended(currentSeeker, conversation.seeker.role.role);
+    }
     if (conversation.booking && !conversation.booking.contactUnlocked) {
       throw new ForbiddenException(
         'Messages are locked until the provider accepts the booking.',

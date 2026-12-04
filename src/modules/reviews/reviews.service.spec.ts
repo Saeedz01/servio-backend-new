@@ -13,7 +13,7 @@ import { createReviewSchema } from './dto/create-review.dto.js';
 function makePrismaMock() {
   return {
     provider: { findUnique: vi.fn() },
-    user: { findUnique: vi.fn() },
+    user: { findUnique: vi.fn(), update: vi.fn() },
     booking: { findUnique: vi.fn() },
     job: { findUnique: vi.fn() },
     bid: { findFirst: vi.fn() },
@@ -66,7 +66,7 @@ describe('ReviewsService', () => {
   it('create: allows a review for an accepted (unlocked) booking', async () => {
     const prisma = makePrismaMock();
     prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
-    prisma.user.findUnique.mockResolvedValue({ id: 'seeker-1' });
+    prisma.user.findUnique.mockResolvedValue({ id: 'seeker-1', role: { role: 'seeker' }, suspendedUntil: null, lastStrikeResetAt: null });
     prisma.booking.findUnique.mockResolvedValue(acceptedBooking());
     prisma.review.create.mockResolvedValue(reviewRow());
     const service = new ReviewsService(prisma as unknown as PrismaService);
@@ -84,7 +84,7 @@ describe('ReviewsService', () => {
   it('create: denies a pending booking, an unrelated seeker, and a booking of another provider', async () => {
     const prisma = makePrismaMock();
     prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
-    prisma.user.findUnique.mockResolvedValue({ id: 'seeker-1' });
+    prisma.user.findUnique.mockResolvedValue({ id: 'seeker-1', role: { role: 'seeker' }, suspendedUntil: null, lastStrikeResetAt: null });
     const service = new ReviewsService(prisma as unknown as PrismaService);
 
     prisma.booking.findUnique.mockResolvedValue(
@@ -106,7 +106,7 @@ describe('ReviewsService', () => {
   it('create: allows a review for a job whose bid was awarded, denies a non-awarded bid', async () => {
     const prisma = makePrismaMock();
     prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
-    prisma.user.findUnique.mockResolvedValue({ id: 'seeker-1' });
+    prisma.user.findUnique.mockResolvedValue({ id: 'seeker-1', role: { role: 'seeker' }, suspendedUntil: null, lastStrikeResetAt: null });
     prisma.job.findUnique.mockResolvedValue({ id: 'job-1', seekerId: 'seeker-1' });
     prisma.bid.findFirst.mockResolvedValue({ id: 'bid-1', status: 'ACCEPTED' });
     prisma.review.create.mockResolvedValue(reviewRow({ bookingId: null, jobId: 'job-1' }));
@@ -171,7 +171,7 @@ describe('ReviewsService', () => {
     prisma.user.findUnique.mockResolvedValue(null);
     await expect(service.create(baseDto())).rejects.toBeInstanceOf(NotFoundException);
 
-    prisma.user.findUnique.mockResolvedValue({ id: 'seeker-1' });
+    prisma.user.findUnique.mockResolvedValue({ id: 'seeker-1', role: { role: 'seeker' }, suspendedUntil: null, lastStrikeResetAt: null });
     prisma.booking.findUnique.mockResolvedValue(null);
     await expect(service.create(baseDto())).rejects.toBeInstanceOf(NotFoundException);
 
@@ -190,7 +190,7 @@ describe('ReviewsService', () => {
   it('create: requires exactly one context and surfaces a duplicate context as a conflict', async () => {
     const prisma = makePrismaMock();
     prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
-    prisma.user.findUnique.mockResolvedValue({ id: 'seeker-1' });
+    prisma.user.findUnique.mockResolvedValue({ id: 'seeker-1', role: { role: 'seeker' }, suspendedUntil: null, lastStrikeResetAt: null });
     const service = new ReviewsService(prisma as unknown as PrismaService);
 
     await expect(
@@ -317,5 +317,39 @@ describe('ReviewsService', () => {
         jobId: '44444444-4444-4444-8444-444444444444',
       }).success,
     ).toBe(false);
+  });
+
+  it('create: a suspended seeker gets a 403 carrying suspendedUntil, and an expired suspension lets the review through', async () => {
+    const prisma = makePrismaMock();
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
+    const service = new ReviewsService(prisma as unknown as PrismaService);
+    const until = new Date(Date.now() + 60_000);
+
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'seeker-1',
+      role: { role: 'seeker' },
+      suspendedUntil: until,
+      lastStrikeResetAt: null,
+    });
+    try {
+      await service.create(baseDto());
+      expect.unreachable('a suspended seeker should not create a review');
+    } catch (error) {
+      expect(error).toBeInstanceOf(ForbiddenException);
+      const response = (error as ForbiddenException).getResponse() as Record<string, unknown>;
+      expect(response.suspendedUntil).toBe(until.toISOString());
+    }
+    expect(prisma.review.create).not.toHaveBeenCalled();
+
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'seeker-1',
+      role: { role: 'seeker' },
+      suspendedUntil: new Date(Date.now() - 1000),
+      lastStrikeResetAt: null,
+    });
+    prisma.booking.findUnique.mockResolvedValue(acceptedBooking());
+    prisma.review.create.mockResolvedValue(reviewRow());
+    const created = await service.create(baseDto());
+    expect(created.statement).toBe('Great work, on time.');
   });
 });

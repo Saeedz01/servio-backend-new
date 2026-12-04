@@ -14,7 +14,7 @@ import { MASKED_PHONE } from './entities/booking.entity.js';
 // controls. No real database is touched.
 function makePrismaMock() {
   return {
-    user: { findUnique: vi.fn() },
+    user: { findUnique: vi.fn(), update: vi.fn() },
     service: { findUnique: vi.fn() },
     booking: { create: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
     providerTokenWallet: { updateMany: vi.fn() },
@@ -67,6 +67,8 @@ function bookingRow(overrides: Record<string, unknown> = {}) {
 function seekerUser() {
   return {
     id: 'seeker-1',
+    suspendedUntil: null,
+    lastStrikeResetAt: null,
     role: { id: 'role-seeker', role: 'seeker', status: 'ACTIVE' },
   };
 }
@@ -123,6 +125,49 @@ describe('BookingsService', () => {
 
     expect(prisma.booking.create).not.toHaveBeenCalled();
     expect(gateway.emitBookingRequested).not.toHaveBeenCalled();
+  });
+
+  it('create: a suspended seeker gets a 403 carrying suspendedUntil, and an expired suspension lets the booking through', async () => {
+    const prisma = makePrismaMock();
+    const gateway = makeGatewayMock();
+    const until = new Date(Date.now() + 60_000);
+    prisma.user.findUnique.mockResolvedValue({
+      ...seekerUser(),
+      suspendedUntil: until,
+    });
+    const service = new BookingsService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as ServioGateway,
+    );
+    const dto = {
+      seekerId: 'seeker-1',
+      serviceId: 'service-1',
+      address: 'Depalpur',
+      neededAt: new Date(Date.now() + 3600_000),
+    };
+
+    try {
+      await service.create(dto);
+      expect.unreachable('a suspended seeker should not create a booking');
+    } catch (error) {
+      expect(error).toBeInstanceOf(ForbiddenException);
+      const response = (error as ForbiddenException).getResponse() as Record<string, unknown>;
+      expect(response.suspendedUntil).toBe(until.toISOString());
+    }
+    expect(prisma.booking.create).not.toHaveBeenCalled();
+
+    prisma.user.findUnique.mockResolvedValue({
+      ...seekerUser(),
+      suspendedUntil: new Date(Date.now() - 1000),
+    });
+    prisma.service.findUnique.mockResolvedValue({ id: 'service-1', status: 'ACTIVE' });
+    prisma.booking.create.mockResolvedValue(bookingRow());
+    const created = await service.create(dto);
+    expect(created.status).toBe('PENDING');
+    expect(prisma.user.update).toHaveBeenCalledWith({
+      where: { id: 'seeker-1' },
+      data: { suspendedUntil: null, lastStrikeResetAt: expect.any(Date) },
+    });
   });
 
   it('accept: spends 1 token atomically, unlocks, and creates the conversation', async () => {

@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { ServioGateway } from '../../realtime/servio.gateway.js';
+import { SuspensionService } from '../users/suspension.service.js';
 import type { CreateBookingDto } from './dto/create-booking.dto.js';
 import type { ListBookingsQuery } from './dto/list-bookings.dto.js';
 import type { UpdateBookingDto } from './dto/update-booking.dto.js';
@@ -43,10 +44,19 @@ const bookingInclude = {
 
 @Injectable()
 export class BookingsService {
+  private readonly suspension: SuspensionService;
+
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly gateway?: ServioGateway,
-  ) {}
+    @Optional() suspension?: SuspensionService,
+  ) {
+    // Optional so unit tests can construct the service with only
+    // the Prisma mock; in the app the module always provides the
+    // shared SuspensionService. The fallback uses the same Prisma
+    // client, so the strike logic is still the single shared one.
+    this.suspension = suspension ?? new SuspensionService(prisma);
+  }
 
   async create(dto: CreateBookingDto): Promise<BookingEntity> {
     const seeker = await this.prisma.user.findUnique({
@@ -57,6 +67,12 @@ export class BookingsService {
     if (seeker.role.role !== 'seeker') {
       throw new ForbiddenException('Only seekers can request a booking.');
     }
+    // Strike suspension gate: an expired suspension is cleared
+    // first, then a seeker still inside the 7-day window is
+    // refused with the suspension end time in the 403 body.
+    // Reads and provider-side writes are never gated.
+    const currentSeeker = await this.suspension.applyExpiryReset(seeker);
+    this.suspension.assertNotSuspended(currentSeeker, seeker.role.role);
     const service = await this.prisma.service.findUnique({ where: { id: dto.serviceId } });
     if (!service) throw new NotFoundException(`Service "${dto.serviceId}" was not found.`);
     // The request form only lists ACTIVE services, but that is UI

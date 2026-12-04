@@ -1,0 +1,281 @@
+import {
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
+import { ReportsService } from './reports.service.js';
+import { SuspensionService } from '../users/suspension.service.js';
+import type { PrismaService } from '../../prisma/prisma.service.js';
+
+// A fake PrismaService: every database method is a vi.fn() the test
+// controls. No real database is touched. The real SuspensionService
+// runs against the same mock, so strike counting and suspension
+// writes are exercised, not stubbed away.
+function makePrismaMock() {
+  return {
+    provider: { findUnique: vi.fn() },
+    user: { findUnique: vi.fn(), update: vi.fn() },
+    booking: { findUnique: vi.fn() },
+    userReport: {
+      create: vi.fn(),
+      findMany: vi.fn(),
+      findUnique: vi.fn(),
+      update: vi.fn(),
+      count: vi.fn(),
+    },
+    $transaction: vi.fn(),
+  };
+}
+
+const SEEKER_ID = '22222222-2222-4222-8222-222222222222';
+const PROVIDER_ID = '11111111-1111-4111-8111-111111111111';
+const PROVIDER_USER_ID = '33333333-3333-4333-8333-333333333333';
+const ADMIN_ID = '44444444-4444-4444-8444-444444444444';
+const BOOKING_ID = '55555555-5555-4555-8555-555555555555';
+function reportRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'report-1',
+    reporterId: PROVIDER_ID,
+    reportedUserId: SEEKER_ID,
+    reason: 'FRAUD',
+    description: 'Took the number and never came.',
+    evidenceUrl: null,
+    status: 'PENDING',
+    reviewedBy: null,
+    reviewedAt: null,
+    targetType: 'SEEKER',
+    serviceRequestId: null,
+    createdAt: new Date('2026-12-01T00:00:00.000Z'),
+    updatedAt: new Date('2026-12-01T00:00:00.000Z'),
+    ...overrides,
+  };
+}
+
+function detailRow(overrides: Record<string, unknown> = {}) {
+  return {
+    ...reportRow(),
+    reporter: { id: PROVIDER_ID, user: { name: 'Rafiq Ahmed' } },
+    reportedUser: {
+      id: SEEKER_ID,
+      name: 'Ayesha',
+      phone: '0300-1111111',
+      role: { role: 'seeker' },
+    },
+    serviceRequest: null,
+    ...overrides,
+  };
+}
+
+// Answers user lookups by id: the admin, the reported seeker, and
+// the reporter's own user row, so admin checks and strike counts
+// can be exercised without sequencing mockResolvedValueOnce calls.
+function userLookupMock() {
+  return async ({ where }: { where: { id: string } }) => {
+    if (where.id === ADMIN_ID) {
+      return {
+        id: ADMIN_ID,
+        role: { role: 'admin' },
+        suspendedUntil: null,
+        lastStrikeResetAt: null,
+      };
+    }
+    if (where.id === SEEKER_ID) {
+      return {
+        id: SEEKER_ID,
+        role: { role: 'seeker' },
+        suspendedUntil: null,
+        lastStrikeResetAt: null,
+      };
+    }
+    if (where.id === PROVIDER_USER_ID) {
+      return { id: PROVIDER_USER_ID, role: { role: 'provider' } };
+    }
+    return null;
+  };
+}
+
+function makeService(prisma: ReturnType<typeof makePrismaMock>) {
+  return new ReportsService(
+    prisma as unknown as PrismaService,
+    new SuspensionService(prisma as unknown as PrismaService),
+  );
+}
+
+describe('ReportsService review', () => {
+  it('findAll: requires an admin, filters by status, and includes strike context', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockImplementation(userLookupMock());
+    prisma.userReport.findMany.mockResolvedValue([detailRow()]);
+    prisma.userReport.count.mockResolvedValue(0);
+    const service = makeService(prisma);
+
+    await expect(service.findAll({ adminId: SEEKER_ID })).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    await expect(service.findAll({ adminId: 'missing-admin' })).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+
+    const items = await service.findAll({ adminId: ADMIN_ID, status: 'PENDING' });
+
+    expect(items).toHaveLength(1);
+    expect(items[0].reporter).toEqual({ providerId: PROVIDER_ID, name: 'Rafiq Ahmed' });
+    expect(items[0].reportedUser).toEqual({
+      id: SEEKER_ID,
+      name: 'Ayesha',
+      phone: '0300-1111111',
+      role: 'seeker',
+    });
+    expect(items[0].booking).toBeNull();
+    expect(items[0].strikeContext.approvedStrikes).toBe(0);
+    expect(items[0].strikeContext.suspendedUntil).toBeNull();
+    expect(prisma.userReport.findMany).toHaveBeenCalledWith({
+      where: { status: 'PENDING' },
+      include: expect.anything(),
+      orderBy: { createdAt: 'desc' },
+    });
+  });
+
+  it('findAll: includes booking details for a SERVICE_REQUEST report', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockImplementation(userLookupMock());
+    prisma.userReport.findMany.mockResolvedValue([
+      detailRow({
+        targetType: 'SERVICE_REQUEST',
+        serviceRequestId: BOOKING_ID,
+        serviceRequest: {
+          id: BOOKING_ID,
+          seekerId: SEEKER_ID,
+          status: 'ACCEPTED',
+          seeker: { id: SEEKER_ID, name: 'Ayesha' },
+          service: { title: 'Fan work', description: 'Ceiling fan repair' },
+        },
+      }),
+    ]);
+    const service = makeService(prisma);
+
+    const items = await service.findAll({ adminId: ADMIN_ID });
+
+    expect(items[0].booking).toEqual({
+      id: BOOKING_ID,
+      title: 'Fan work',
+      description: 'Ceiling fan repair',
+      status: 'ACCEPTED',
+      seekerId: SEEKER_ID,
+      seekerName: 'Ayesha',
+    });
+  });
+
+  it('findOne: 404s on a missing report, 403s a non-admin, and lists previous reports', async () => {
+    const prisma = makePrismaMock();
+    prisma.userReport.findUnique.mockResolvedValue(null);
+    const service = makeService(prisma);
+
+    await expect(service.findOne('missing', ADMIN_ID)).rejects.toBeInstanceOf(NotFoundException);
+
+    prisma.userReport.findUnique.mockResolvedValue(detailRow());
+    await expect(service.findOne('report-1', SEEKER_ID)).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+
+    prisma.user.findUnique.mockImplementation(userLookupMock());
+    prisma.userReport.findMany.mockResolvedValue([reportRow({ id: 'report-0', status: 'REJECTED' })]);
+    const detail = await service.findOne('report-1', ADMIN_ID);
+
+    expect(detail.id).toBe('report-1');
+    expect(detail.previousReports).toHaveLength(1);
+    expect(detail.previousReports[0].id).toBe('report-0');
+    expect(detail.previousReports[0].status).toBe('REJECTED');
+    expect(prisma.userReport.findMany).toHaveBeenCalledWith({
+      where: { reportedUserId: SEEKER_ID, id: { not: 'report-1' } },
+      orderBy: { createdAt: 'desc' },
+    });
+  });
+
+  it('review: approving sets reviewer and time, and suspends on the 3rd approved strike in the same transaction', async () => {
+    const prisma = makePrismaMock();
+    prisma.userReport.findUnique.mockResolvedValue(reportRow());
+    prisma.user.findUnique.mockImplementation(userLookupMock());
+    prisma.userReport.count.mockResolvedValue(3);
+    prisma.userReport.update.mockResolvedValue(
+      reportRow({ status: 'APPROVED', reviewedBy: ADMIN_ID, reviewedAt: new Date() }),
+    );
+    prisma.user.update.mockResolvedValue({});
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = makeService(prisma);
+
+    const reviewed = await service.review('report-1', { adminId: ADMIN_ID, decision: 'APPROVED' });
+
+    expect(reviewed.status).toBe('APPROVED');
+    expect(reviewed.reviewedBy).toBe(ADMIN_ID);
+    expect(reviewed.reviewedAt).not.toBeNull();
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(prisma.userReport.update).toHaveBeenCalledWith({
+      where: { id: 'report-1' },
+      data: { status: 'APPROVED', reviewedBy: ADMIN_ID, reviewedAt: expect.any(Date) },
+    });
+    // The suspension write happened inside the same transaction.
+    expect(prisma.user.update).toHaveBeenCalledWith({
+      where: { id: SEEKER_ID },
+      data: { suspendedUntil: expect.any(Date) },
+    });
+  });
+
+  it('review: rejecting changes only the status and creates no strike', async () => {
+    const prisma = makePrismaMock();
+    prisma.userReport.findUnique.mockResolvedValue(reportRow());
+    prisma.user.findUnique.mockImplementation(userLookupMock());
+    prisma.userReport.update.mockResolvedValue(
+      reportRow({ status: 'REJECTED', reviewedBy: ADMIN_ID, reviewedAt: new Date() }),
+    );
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = makeService(prisma);
+
+    const reviewed = await service.review('report-1', { adminId: ADMIN_ID, decision: 'REJECTED' });
+
+    expect(reviewed.status).toBe('REJECTED');
+    expect(prisma.userReport.count).not.toHaveBeenCalled();
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('review: a second decision is a 409 and counts the report only once', async () => {
+    const prisma = makePrismaMock();
+    prisma.userReport.findUnique.mockResolvedValue(reportRow());
+    prisma.user.findUnique.mockImplementation(userLookupMock());
+    prisma.userReport.count.mockResolvedValue(1);
+    prisma.userReport.update.mockResolvedValue(
+      reportRow({ status: 'APPROVED', reviewedBy: ADMIN_ID, reviewedAt: new Date() }),
+    );
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = makeService(prisma);
+
+    await service.review('report-1', { adminId: ADMIN_ID, decision: 'APPROVED' });
+
+    prisma.userReport.findUnique.mockResolvedValue(
+      reportRow({ status: 'APPROVED', reviewedBy: ADMIN_ID }),
+    );
+    await expect(
+      service.review('report-1', { adminId: ADMIN_ID, decision: 'REJECTED' }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(prisma.userReport.count).toHaveBeenCalledTimes(1);
+  });
+
+  it('review: 404s on a missing report and 403s a non-admin, writing nothing', async () => {
+    const prisma = makePrismaMock();
+    prisma.userReport.findUnique.mockResolvedValue(null);
+    const service = makeService(prisma);
+
+    await expect(
+      service.review('missing', { adminId: ADMIN_ID, decision: 'APPROVED' }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+
+    prisma.userReport.findUnique.mockResolvedValue(reportRow());
+    prisma.user.findUnique.mockImplementation(userLookupMock());
+    await expect(
+      service.review('report-1', { adminId: SEEKER_ID, decision: 'APPROVED' }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(prisma.userReport.update).not.toHaveBeenCalled();
+  });
+});

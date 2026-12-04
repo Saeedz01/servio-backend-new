@@ -9,6 +9,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { ServioGateway } from '../../realtime/servio.gateway.js';
+import { SuspensionService } from '../users/suspension.service.js';
 import type { CreateJobDto } from './dto/create-job.dto.js';
 import type { UpdateJobDto } from './dto/update-job.dto.js';
 import type { ListJobsQuery } from './dto/list-jobs.dto.js';
@@ -42,13 +43,24 @@ const jobInclude = {
 
 @Injectable()
 export class JobsService {
+  private readonly suspension: SuspensionService;
+
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly gateway?: ServioGateway,
-  ) {}
+    @Optional() suspension?: SuspensionService,
+  ) {
+    // Optional so unit tests can construct the service with only
+    // the Prisma mock; in the app the module always provides the
+    // shared SuspensionService. The fallback uses the same Prisma
+    // client, so the strike logic is still the single shared one.
+    this.suspension = suspension ?? new SuspensionService(prisma);
+  }
 
   // Post a job. Only a user with the seeker role can post one, and
-  // the category must exist. Every job starts out PENDING.
+  // the category must exist. Every job starts out PENDING. A
+  // seeker inside a strike suspension is refused (403, with the
+  // suspension end time) after an expired suspension is cleared.
   async create(dto: CreateJobDto): Promise<JobEntity> {
     const seeker = await this.prisma.user.findUnique({
       where: { id: dto.seekerId },
@@ -60,6 +72,8 @@ export class JobsService {
     if (seeker.role.role !== 'seeker') {
       throw new ForbiddenException('Only seekers can post jobs.');
     }
+    const currentSeeker = await this.suspension.applyExpiryReset(seeker);
+    this.suspension.assertNotSuspended(currentSeeker, seeker.role.role);
     const category = await this.prisma.serviceCategory.findUnique({
       where: { id: dto.categoryId },
     });
