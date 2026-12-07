@@ -6,10 +6,12 @@ import { listJobsSchema } from './dto/list-jobs.dto.js';
 import { MASKED_PHONE } from './entities/job.entity.js';
 
 // A fake PrismaService: every database method is a vi.fn() the test
-// controls. No real database is touched.
+// controls. No real database is touched. The seeker gate reads
+// user.findUnique, so it defaults to an unsuspended seeker;
+// tests that need another seeker override it.
 function makePrismaMock() {
   return {
-    user: { findUnique: vi.fn(), update: vi.fn() },
+    user: { findUnique: vi.fn().mockResolvedValue(seekerUser('seeker')), update: vi.fn() },
     provider: { findUnique: vi.fn() },
     service: { findMany: vi.fn() },
     serviceCategory: { findUnique: vi.fn() },
@@ -21,9 +23,12 @@ function makePrismaMock() {
       delete: vi.fn(),
     },
     bid: { findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
-    contactReveal: { findUnique: vi.fn(), count: vi.fn(), create: vi.fn() },
+    contactReveal: { findUnique: vi.fn(), count: vi.fn(), create: vi.fn(), update: vi.fn() },
     conversation: { findUnique: vi.fn(), create: vi.fn() },
     providerTokenWallet: { findUnique: vi.fn(), updateMany: vi.fn() },
+    userReport: { count: vi.fn().mockResolvedValue(0) },
+    suspensionHistory: { create: vi.fn() },
+    platformSettings: { findUnique: vi.fn().mockResolvedValue(null) },
     $transaction: vi.fn(),
   };
 }
@@ -35,6 +40,7 @@ function revealRow(overrides: Record<string, unknown> = {}) {
     seekerId: 'user-1',
     jobId: 'job-1',
     tokensCharged: 1,
+    expiresAt: null,
     createdAt: new Date(),
     updatedAt: new Date(),
     ...overrides,
@@ -63,7 +69,7 @@ function jobRow(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function seekerUser(role: string) {
+function seekerUser(role: string, overrides: Record<string, unknown> = {}) {
   return {
     id: 'user-1',
     name: 'Ayesha',
@@ -73,6 +79,7 @@ function seekerUser(role: string) {
     suspendedUntil: null,
     lastStrikeResetAt: null,
     role: { id: 'role-seeker', role, status: 'ACTIVE' },
+    ...overrides,
   };
 }
 
@@ -324,9 +331,16 @@ describe('JobsService', () => {
 
     expect(awarded.status).toBe('AWARDED');
     // Free unlock: a ContactReveal row for the pair, no wallet touch,
-    // and a NULL jobId so it consumes no per-job cap slot.
+    // and a NULL jobId so it consumes no per-job cap slot. Phone
+    // visibility ends at the configured contactVisibilityDays.
     expect(prisma.contactReveal.create).toHaveBeenCalledWith({
-      data: { providerId: 'provider-1', seekerId: 'user-1', jobId: null, tokensCharged: 0 },
+      data: {
+        providerId: 'provider-1',
+        seekerId: 'user-1',
+        jobId: null,
+        tokensCharged: 0,
+        expiresAt: expect.any(Date),
+      },
     });
     expect(prisma.providerTokenWallet.updateMany).not.toHaveBeenCalled();
     expect(prisma.conversation.create).toHaveBeenCalledWith({
@@ -581,7 +595,13 @@ describe('JobsService', () => {
       data: { balance: { decrement: 1 } },
     });
     expect(prisma.contactReveal.create).toHaveBeenCalledWith({
-      data: { providerId: 'provider-1', seekerId: 'user-1', jobId: 'job-1', tokensCharged: 1 },
+      data: {
+        providerId: 'provider-1',
+        seekerId: 'user-1',
+        jobId: 'job-1',
+        tokensCharged: 1,
+        expiresAt: expect.any(Date),
+      },
     });
     expect(revealed.phone).toBe('0300-1111111');
     expect(revealed.tokensCharged).toBe(1);
@@ -676,5 +696,172 @@ describe('JobsService', () => {
     }
     expect(listJobsSchema.safeParse({ q: 'x'.repeat(201) }).success).toBe(false);
     expect(listJobsSchema.safeParse({}).success).toBe(true);
+  });
+
+  it('gates: a suspended seeker cannot update, award, cancel, complete or delete a job', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(
+      seekerUser('seeker', {
+        suspendedUntil: new Date(Date.now() + 60_000),
+      }),
+    );
+    prisma.job.findUnique.mockResolvedValue(jobRow());
+    prisma.bid.findUnique.mockResolvedValue({
+      id: 'bid-1',
+      jobId: 'job-1',
+      providerId: 'provider-1',
+      status: 'PENDING',
+    });
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1', userId: 'user-provider-1' });
+    const service = new JobsService(prisma as unknown as PrismaService);
+
+    await expect(service.update('job-1', { title: 'New' })).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    await expect(service.award('job-1', { bidId: 'bid-1' })).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    await expect(service.cancel('job-1')).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(service.remove('job-1', 'user-1')).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(service.complete('job-1')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.job.update).not.toHaveBeenCalled();
+    expect(prisma.job.delete).not.toHaveBeenCalled();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('reveal: writes expiresAt from the configured visibility, and a second reveal while active is free', async () => {
+    const prisma = makePrismaMock();
+    const before = Date.now();
+    prisma.platformSettings.findUnique.mockResolvedValue({
+      suspensionDurationDays: 7,
+      contactVisibilityDays: 5,
+      updatedAt: new Date(),
+      updatedBy: 'admin-1',
+    });
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1', user: { status: 'ACTIVE' } });
+    prisma.job.findUnique.mockResolvedValue(jobRow());
+    prisma.contactReveal.findUnique.mockResolvedValue(null);
+    prisma.contactReveal.count.mockResolvedValue(0);
+    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 1 });
+    prisma.contactReveal.create.mockImplementation(
+      async ({ data }: { data: Record<string, unknown> }) => revealRow({ ...data }),
+    );
+    prisma.providerTokenWallet.findUnique.mockResolvedValue({ balance: 39 });
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = new JobsService(prisma as unknown as PrismaService);
+
+    const revealed = await service.reveal('job-1', { providerId: 'provider-1' });
+
+    expect(revealed.alreadyRevealed).toBe(false);
+    expect(revealed.tokensCharged).toBe(1);
+    expect(revealed.expiresAt).not.toBeNull();
+    const expiresAt = (revealed.expiresAt as Date).getTime();
+    expect(expiresAt - before).toBeGreaterThanOrEqual(5 * 24 * 60 * 60 * 1000 - 5000);
+    expect(expiresAt - before).toBeLessThanOrEqual(5 * 24 * 60 * 60 * 1000 + 5000);
+    // The cap counts only ACTIVE reveals for the job.
+    expect(prisma.contactReveal.count).toHaveBeenCalledWith({
+      where: {
+        jobId: 'job-1',
+        OR: [{ expiresAt: null }, { expiresAt: { gt: expect.any(Date) } }],
+      },
+    });
+  });
+
+  it('reveal: an expired pair is charged again and the SAME row is updated, never duplicated', async () => {
+    const prisma = makePrismaMock();
+    const expired = revealRow({ expiresAt: new Date(Date.now() - 1000) });
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1', user: { status: 'ACTIVE' } });
+    prisma.job.findUnique.mockResolvedValue(jobRow());
+    prisma.contactReveal.findUnique.mockResolvedValue(expired);
+    prisma.contactReveal.count.mockResolvedValue(0);
+    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 1 });
+    prisma.contactReveal.update.mockImplementation(
+      async ({ data }: { data: Record<string, unknown> }) => revealRow({ ...data, id: 'reveal-1' }),
+    );
+    prisma.providerTokenWallet.findUnique.mockResolvedValue({ balance: 39 });
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = new JobsService(prisma as unknown as PrismaService);
+
+    const revealed = await service.reveal('job-1', { providerId: 'provider-1' });
+
+    expect(revealed.alreadyRevealed).toBe(false);
+    expect(revealed.tokensCharged).toBe(1);
+    expect(revealed.id).toBe('reveal-1');
+    expect(revealed.expiresAt).not.toBeNull();
+    expect((revealed.expiresAt as Date).getTime()).toBeGreaterThan(Date.now());
+    expect(prisma.contactReveal.create).not.toHaveBeenCalled();
+    expect(prisma.contactReveal.update).toHaveBeenCalledWith({
+      where: {
+        seekerId_providerId: { seekerId: 'user-1', providerId: 'provider-1' },
+      },
+      data: {
+        expiresAt: expect.any(Date),
+        jobId: 'job-1',
+        tokensCharged: 1,
+      },
+    });
+  });
+
+  it('reveal: a grandfathered (NULL expiry) pair is free, and an expired pair does not consume a cap slot', async () => {
+    const prisma = makePrismaMock();
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1', user: { status: 'ACTIVE' } });
+    prisma.job.findUnique.mockResolvedValue(jobRow());
+    // NULL expiresAt: free, no transaction at all.
+    prisma.contactReveal.findUnique.mockResolvedValue(revealRow({ expiresAt: null }));
+    prisma.providerTokenWallet.findUnique.mockResolvedValue({ balance: 39 });
+    const service = new JobsService(prisma as unknown as PrismaService);
+
+    const free = await service.reveal('job-1', { providerId: 'provider-1' });
+    expect(free.alreadyRevealed).toBe(true);
+    expect(free.tokensCharged).toBe(0);
+    expect(free.expiresAt).toBeNull();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+
+    // Expired pair on a job whose cap count returns 3 ACTIVE
+    // reveals would conflict — but the count query itself only
+    // counts active rows, so expired rows never fill the cap.
+    // Here the count is 3 active: the re-reveal conflicts.
+    prisma.contactReveal.findUnique.mockResolvedValue(
+      revealRow({ expiresAt: new Date(Date.now() - 1000) }),
+    );
+    prisma.contactReveal.count.mockResolvedValue(3);
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    await expect(service.reveal('job-1', { providerId: 'provider-1' })).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(prisma.providerTokenWallet.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('award: an existing expired reveal row is left untouched, and a settings change never rewrites it', async () => {
+    const prisma = makePrismaMock();
+    const gateway = { emitJobAwarded: vi.fn() };
+    prisma.job.findUnique.mockResolvedValue(jobRow());
+    prisma.bid.findUnique.mockResolvedValue({
+      id: 'bid-1',
+      jobId: 'job-1',
+      providerId: 'provider-1',
+      status: 'PENDING',
+    });
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1', userId: 'user-provider-1' });
+    prisma.contactReveal.findUnique.mockResolvedValue(
+      revealRow({ expiresAt: new Date(Date.now() - 1000) }),
+    );
+    prisma.conversation.findUnique.mockResolvedValue(null);
+    prisma.conversation.create.mockResolvedValue({ id: 'conversation-1', jobId: 'job-1' });
+    prisma.job.update.mockResolvedValue(jobRow({ status: 'AWARDED' }));
+    prisma.bid.update.mockResolvedValue({ id: 'bid-1', status: 'ACCEPTED' });
+    prisma.bid.updateMany.mockResolvedValue({ count: 0 });
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = new JobsService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as Parameters<typeof JobsService>[1],
+    );
+
+    const awarded = await service.award('job-1', { bidId: 'bid-1' });
+
+    expect(awarded.status).toBe('AWARDED');
+    expect(prisma.contactReveal.create).not.toHaveBeenCalled();
+    expect(prisma.contactReveal.update).not.toHaveBeenCalled();
+    expect(prisma.providerTokenWallet.updateMany).not.toHaveBeenCalled();
   });
 });

@@ -18,10 +18,19 @@ function makePrismaMock() {
       findMany: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
+      updateMany: vi.fn(),
       delete: vi.fn(),
     },
     role: { findUnique: vi.fn() },
     provider: { findUnique: vi.fn(), update: vi.fn() },
+    userReport: { count: vi.fn().mockResolvedValue(0) },
+    suspensionHistory: {
+      create: vi.fn(),
+      findMany: vi.fn().mockResolvedValue([]),
+      findFirst: vi.fn().mockResolvedValue(null),
+    },
+    platformSettings: { findUnique: vi.fn().mockResolvedValue(null), upsert: vi.fn() },
+    $transaction: vi.fn(),
   };
 }
 
@@ -35,6 +44,8 @@ function userRow(overrides: Record<string, unknown> = {}) {
     password: 'hashed',
     roleId: 'role-provider',
     status: 'ACTIVE',
+    suspendedUntil: null,
+    lastStrikeResetAt: null,
     createdAt: new Date(),
     updatedAt: new Date(),
     role: roleRow,
@@ -114,7 +125,7 @@ describe('UsersService', () => {
     expect(loggedIn.providerId).toBeNull();
   });
 
-  it('login: a suspended seeker still logs in, with isSuspended and suspendedUntil in the response', async () => {
+  it('login: a strike-suspended seeker is denied with the 403 denial shape', async () => {
     const prisma = makePrismaMock();
     const hash = await bcrypt.hash('correct-password', 10);
     const until = new Date(Date.now() + 60_000);
@@ -127,13 +138,20 @@ describe('UsersService', () => {
         lastStrikeResetAt: null,
       }),
     );
+    prisma.userReport.count.mockResolvedValue(3);
     const service = new UsersService(prisma as unknown as PrismaService);
 
-    const loggedIn = await service.login({ phone: '0300-1111111', password: 'correct-password' });
-
-    expect(loggedIn.isSuspended).toBe(true);
-    expect(loggedIn.suspendedUntil).toEqual(until);
-    expect(loggedIn).not.toHaveProperty('lastStrikeResetAt');
+    const error = await service
+      .login({ phone: '0300-1111111', password: 'correct-password' })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ForbiddenException);
+    const response = (error as ForbiddenException).getResponse() as Record<string, unknown>;
+    expect(response.message).toBe('This account is suspended because of approved reports.');
+    expect(response.code).toBe('ACCOUNT_SUSPENDED');
+    expect(response.reason).toBe('STRIKE_SUSPENSION');
+    expect(response.suspendedUntil).toBe(until.toISOString());
+    expect(response.suspensionDurationDays).toBe(7);
+    expect(response.approvedStrikes).toBe(3);
     expect(prisma.user.update).not.toHaveBeenCalled();
   });
 
@@ -177,9 +195,18 @@ describe('UsersService', () => {
       NotFoundException,
     );
 
-    prisma.user.findUnique
-      .mockResolvedValueOnce(userRow())
-      .mockResolvedValueOnce(userRow({ id: 'user-2', phone: '0300-3333333' }));
+    // Answer lookups by what is asked for: the target by id, the
+    // phone clash by phone (findOne's strike-count lookup also
+    // goes through findUnique, by id, and gets the target row).
+    prisma.user.findUnique.mockImplementation(
+      async ({ where }: { where: { id?: string; phone?: string } }) => {
+        if (where.phone === '0300-3333333') {
+          return userRow({ id: 'user-2', phone: '0300-3333333' });
+        }
+        if (where.id === 'user-1') return userRow();
+        return null;
+      },
+    );
     await expect(service.update('user-1', { phone: '0300-3333333' })).rejects.toBeInstanceOf(
       ConflictException,
     );
@@ -324,5 +351,240 @@ describe('UsersService', () => {
       }).success,
     ).toBe(true);
     expect(updateUserSchema.safeParse({ name: 'New Name' }).success).toBe(true);
+  });
+
+  it('login: the denial carries the configured suspension duration, and a manual SUSPENDED status never denies login', async () => {
+    const prisma = makePrismaMock();
+    const hash = await bcrypt.hash('correct-password', 10);
+    const until = new Date(Date.now() + 60_000);
+    prisma.platformSettings.findUnique.mockResolvedValue({
+      suspensionDurationDays: 14,
+      contactVisibilityDays: 30,
+      updatedAt: new Date(),
+      updatedBy: 'admin-1',
+    });
+    prisma.user.findUnique.mockResolvedValue(
+      userRow({
+        password: hash,
+        role: { id: 'role-seeker', role: 'seeker', status: 'ACTIVE' },
+        provider: null,
+        suspendedUntil: until,
+        lastStrikeResetAt: null,
+      }),
+    );
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    const error = await service
+      .login({ phone: '0300-1111111', password: 'correct-password' })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ForbiddenException);
+    expect(
+      ((error as ForbiddenException).getResponse() as Record<string, unknown>)
+        .suspensionDurationDays,
+    ).toBe(14);
+
+    // Same seeker, manual status SUSPENDED, no strike window:
+    // login succeeds — the availability toggle must not trap anyone.
+    prisma.user.findUnique.mockResolvedValue(
+      userRow({
+        password: hash,
+        role: { id: 'role-seeker', role: 'seeker', status: 'ACTIVE' },
+        provider: null,
+        status: 'SUSPENDED',
+        suspendedUntil: null,
+        lastStrikeResetAt: null,
+      }),
+    );
+    const loggedIn = await service.login({ phone: '0300-1111111', password: 'correct-password' });
+    expect(loggedIn.isSuspended).toBe(false);
+    expect(loggedIn.approvedStrikes).toBe(0);
+  });
+
+  it('findOne: carries the computed strike count, and stays ungated for a suspended seeker', async () => {
+    const prisma = makePrismaMock();
+    const until = new Date(Date.now() + 60_000);
+    prisma.user.findUnique.mockResolvedValue(
+      userRow({
+        role: { id: 'role-seeker', role: 'seeker', status: 'ACTIVE' },
+        provider: null,
+        suspendedUntil: until,
+        lastStrikeResetAt: null,
+      }),
+    );
+    prisma.userReport.count.mockResolvedValue(3);
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    const found = await service.findOne('user-1');
+
+    expect(found.isSuspended).toBe(true);
+    expect(found.approvedStrikes).toBe(3);
+    expect(found.suspendedUntil).toEqual(until);
+  });
+
+  it('liftSuspension: lifts in one transaction, records REMOVED_EARLY, and preserves the strike count', async () => {
+    const prisma = makePrismaMock();
+    const adminId = '44444444-4444-4444-8444-444444444444';
+    const until = new Date(Date.now() + 60_000);
+    const seeker = userRow({
+      role: { id: 'role-seeker', role: 'seeker', status: 'ACTIVE' },
+      provider: null,
+      suspendedUntil: until,
+      lastStrikeResetAt: null,
+    });
+    // The final findOne re-read (4th lookup) sees the lifted row;
+    // earlier lookups see the suspended row.
+    let lookups = 0;
+    prisma.user.findUnique.mockImplementation(async ({ where }: { where: { id: string } }) => {
+      lookups += 1;
+      if (where.id === adminId) {
+        return userRow({ id: adminId, role: { id: 'role-admin', role: 'admin', status: 'ACTIVE' } });
+      }
+      if (lookups >= 4) {
+        return { ...seeker, suspendedUntil: null };
+      }
+      return seeker;
+    });
+    prisma.userReport.count.mockResolvedValue(3);
+    prisma.suspensionHistory.findFirst.mockResolvedValue({
+      id: 'history-1',
+      durationDays: 7,
+    });
+    prisma.user.updateMany.mockResolvedValue({ count: 1 });
+    prisma.suspensionHistory.create.mockResolvedValue({ id: 'history-2' });
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    const lifted = await service.liftSuspension('user-1', { adminId });
+
+    expect(lifted.isSuspended).toBe(false);
+    expect(lifted.suspendedUntil).toBeNull();
+    expect(prisma.user.updateMany).toHaveBeenCalledWith({
+      where: { id: 'user-1', suspendedUntil: { gt: expect.any(Date) } },
+      data: { suspendedUntil: null },
+    });
+    expect(prisma.suspensionHistory.create).toHaveBeenCalledWith({
+      data: {
+        userId: 'user-1',
+        action: 'REMOVED_EARLY',
+        reason: 'SUSPENSION_REMOVED_EARLY',
+        durationDays: 7,
+        approvedStrikes: 3,
+        suspendedUntil: until,
+        adminId,
+        removedAt: expect.any(Date),
+      },
+    });
+    // The lift never touches lastStrikeResetAt or status.
+    const updateArg = prisma.user.updateMany.mock.calls[0][0] as {
+      data: Record<string, unknown>;
+    };
+    expect(updateArg.data).not.toHaveProperty('lastStrikeResetAt');
+    expect(updateArg.data).not.toHaveProperty('status');
+  });
+
+  it('liftSuspension: 404s on an unknown user, 403s a non-admin, and 409s when not strike-suspended', async () => {
+    const prisma = makePrismaMock();
+    const adminId = '44444444-4444-4444-8444-444444444444';
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    prisma.user.findUnique.mockResolvedValue(null);
+    await expect(service.liftSuspension('missing', { adminId })).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+
+    prisma.user.findUnique.mockImplementation(async ({ where }: { where: { id: string } }) => {
+      if (where.id === adminId) {
+        return userRow({
+          id: adminId,
+          role: { id: 'role-seeker', role: 'seeker', status: 'ACTIVE' },
+          provider: null,
+        });
+      }
+      return userRow({
+        role: { id: 'role-seeker', role: 'seeker', status: 'ACTIVE' },
+        provider: null,
+        suspendedUntil: new Date(Date.now() + 60_000),
+        lastStrikeResetAt: null,
+      });
+    });
+    await expect(service.liftSuspension('user-1', { adminId })).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+
+    // Admin, but no active strike suspension (manual SUSPENDED only).
+    prisma.user.findUnique.mockImplementation(async ({ where }: { where: { id: string } }) => {
+      if (where.id === adminId) {
+        return userRow({ id: adminId, role: { id: 'role-admin', role: 'admin', status: 'ACTIVE' } });
+      }
+      return userRow({
+        role: { id: 'role-seeker', role: 'seeker', status: 'ACTIVE' },
+        provider: null,
+        status: 'SUSPENDED',
+        suspendedUntil: null,
+        lastStrikeResetAt: null,
+      });
+    });
+    await expect(service.liftSuspension('user-1', { adminId })).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('suspensionHistory: returns newest first for an admin, and 403s a non-admin', async () => {
+    const prisma = makePrismaMock();
+    const adminId = '44444444-4444-4444-8444-444444444444';
+    prisma.user.findUnique.mockImplementation(async ({ where }: { where: { id: string } }) => {
+      if (where.id === adminId) {
+        return userRow({ id: adminId, role: { id: 'role-admin', role: 'admin', status: 'ACTIVE' } });
+      }
+      return userRow();
+    });
+    const rows = [
+      {
+        id: 'h2',
+        userId: 'user-1',
+        action: 'EXPIRED',
+        reason: 'SUSPENSION_EXPIRED',
+        durationDays: null,
+        approvedStrikes: 3,
+        suspendedUntil: new Date('2026-12-01T00:00:00.000Z'),
+        adminId: null,
+        removedAt: null,
+        createdAt: new Date('2026-12-08T00:00:00.000Z'),
+      },
+      {
+        id: 'h1',
+        userId: 'user-1',
+        action: 'APPLIED',
+        reason: 'AUTOMATIC_SUSPENSION_3_STRIKES',
+        durationDays: 7,
+        approvedStrikes: 3,
+        suspendedUntil: new Date('2026-12-08T00:00:00.000Z'),
+        adminId,
+        removedAt: null,
+        createdAt: new Date('2026-12-01T00:00:00.000Z'),
+      },
+    ];
+    prisma.suspensionHistory.findMany.mockResolvedValue(rows);
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    const history = await service.suspensionHistory('user-1', adminId);
+
+    expect(history.map((row) => row.id)).toEqual(['h2', 'h1']);
+    expect(history[0].action).toBe('EXPIRED');
+    expect(prisma.suspensionHistory.findMany).toHaveBeenCalledWith({
+      where: { userId: 'user-1' },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    prisma.user.findUnique.mockResolvedValue(
+      userRow({
+        role: { id: 'role-seeker', role: 'seeker', status: 'ACTIVE' },
+        provider: null,
+      }),
+    );
+    await expect(service.suspensionHistory('user-1', 'user-1')).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
   });
 });

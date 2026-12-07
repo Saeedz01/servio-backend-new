@@ -19,6 +19,13 @@ export interface UserEntity {
   // future. Providers and admins are always false, even if a
   // suspendedUntil value were somehow present on their row.
   isSuspended: boolean;
+  // Current strike count (APPROVED reports after the last reset).
+  // Computed by the service with SuspensionService.countStrikes
+  // for login / findOne / findAll only — an N+1 read that is
+  // accepted for those three paths, so list responses stay
+  // accurate without a denormalised counter. Callers that do not
+  // compute it pass nothing and get 0.
+  approvedStrikes: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -26,8 +33,9 @@ export interface UserEntity {
 type UserRow = User & { role: Role; provider: Provider | null };
 
 // Converts a database row (with its role and provider loaded) into the
-// shape the API returns.
-export function toUserEntity(user: UserRow): UserEntity {
+// shape the API returns. approvedStrikes is passed in by callers
+// that computed it (see the interface comment); it defaults to 0.
+export function toUserEntity(user: UserRow, approvedStrikes = 0): UserEntity {
   const suspendedUntil = user.suspendedUntil ?? null;
   return {
     id: user.id,
@@ -40,6 +48,7 @@ export function toUserEntity(user: UserRow): UserEntity {
     suspendedUntil,
     isSuspended:
       user.role.role === 'seeker' && suspendedUntil !== null && suspendedUntil.getTime() > Date.now(),
+    approvedStrikes,
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,
   };

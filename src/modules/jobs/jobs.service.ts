@@ -9,6 +9,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { ServioGateway } from '../../realtime/servio.gateway.js';
+import { SettingsService } from '../settings/settings.service.js';
 import { SuspensionService } from '../users/suspension.service.js';
 import type { CreateJobDto } from './dto/create-job.dto.js';
 import type { UpdateJobDto } from './dto/update-job.dto.js';
@@ -17,6 +18,7 @@ import type { AwardJobDto } from './dto/award-job.dto.js';
 import type { RevealJobDto } from './dto/reveal-job.dto.js';
 import { toJobEntity, type JobEntity } from './entities/job.entity.js';
 import {
+  isRevealActive,
   toContactRevealEntity,
   type ContactRevealEntity,
 } from './entities/contact-reveal.entity.js';
@@ -44,17 +46,39 @@ const jobInclude = {
 @Injectable()
 export class JobsService {
   private readonly suspension: SuspensionService;
+  private readonly settings: SettingsService;
 
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly gateway?: ServioGateway,
     @Optional() suspension?: SuspensionService,
+    @Optional() settings?: SettingsService,
   ) {
     // Optional so unit tests can construct the service with only
     // the Prisma mock; in the app the module always provides the
-    // shared SuspensionService. The fallback uses the same Prisma
-    // client, so the strike logic is still the single shared one.
-    this.suspension = suspension ?? new SuspensionService(prisma);
+    // shared SuspensionService and SettingsService. The fallbacks
+    // use the same Prisma client, so the strike logic and the
+    // settings read are still the single shared ones.
+    this.settings = settings ?? new SettingsService(prisma);
+    this.suspension = suspension ?? new SuspensionService(prisma, this.settings);
+  }
+
+  // The gate every seeker-side job write runs, on the job's own
+  // seekerId: an expired suspension is cleared first, then a
+  // seeker still inside the suspension window is refused with
+  // the suspension end time in the 403 body. Runs before any
+  // write, using the seeker row loaded here (the job entity
+  // carries only the seekerId, not the suspension fields).
+  private async gateSeeker(seekerId: string): Promise<void> {
+    const seeker = await this.prisma.user.findUnique({
+      where: { id: seekerId },
+      include: { role: true },
+    });
+    if (!seeker) {
+      throw new NotFoundException(`User "${seekerId}" was not found.`);
+    }
+    const current = await this.suspension.applyExpiryReset(seeker);
+    this.suspension.assertNotSuspended(current, seeker.role.role);
   }
 
   // Post a job. Only a user with the seeker role can post one, and
@@ -166,9 +190,12 @@ export class JobsService {
   }
 
   // Edit a job while it is still pending. The status is changed
-  // through the award/cancel/complete endpoints, not here.
+  // through the award/cancel/complete endpoints, not here. A
+  // strike-suspended seeker may not edit: the gate runs on the
+  // job's seekerId before any write, ahead of the PENDING check.
   async update(id: string, dto: UpdateJobDto): Promise<JobEntity> {
     const existing = await this.findOne(id);
+    await this.gateSeeker(existing.seekerId);
     if (existing.status !== 'PENDING') {
       throw new ConflictException('Only a pending job can be edited.');
     }
@@ -202,6 +229,9 @@ export class JobsService {
     if (job.seekerId !== seekerId) {
       throw new ForbiddenException('Only the seeker who posted a job can delete it.');
     }
+    // Strike-suspension gate: after ownership (so a non-owner
+    // learns nothing extra), before the delete.
+    await this.gateSeeker(job.seekerId);
     if (job.status !== 'PENDING') {
       throw new ConflictException('Only a pending job can be deleted.');
     }
@@ -251,6 +281,9 @@ export class JobsService {
     if (!provider) {
       throw new NotFoundException(`Provider "${bid.providerId}" was not found.`);
     }
+    // Strike-suspension gate on the job's seeker, before the
+    // award transaction runs.
+    await this.gateSeeker(job.seekerId);
     const awarded = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.job.update({
         where: { id },
@@ -267,12 +300,22 @@ export class JobsService {
       };
       const existingReveal = await tx.contactReveal.findUnique({ where: pairWhere });
       if (!existingReveal) {
+        // Free unlock, with phone visibility ending at the award
+        // time plus the configured contactVisibilityDays. An
+        // existing row — charged or free, active or expired — is
+        // left exactly as it was: after expiry the provider
+        // re-reveals through the reveal endpoint and is charged
+        // under the normal rules.
+        const settings = await this.settings.getSettings(tx);
         await tx.contactReveal.create({
           data: {
             providerId: bid.providerId,
             seekerId: job.seekerId,
             jobId: null,
             tokensCharged: 0,
+            expiresAt: new Date(
+              Date.now() + settings.contactVisibilityDays * 24 * 60 * 60 * 1000,
+            ),
           },
         });
       }
@@ -298,6 +341,7 @@ export class JobsService {
 
   async cancel(id: string): Promise<JobEntity> {
     const job = await this.findOne(id);
+    await this.gateSeeker(job.seekerId);
     if (job.status !== 'PENDING') {
       throw new ConflictException('Only a pending job can be cancelled.');
     }
@@ -311,6 +355,7 @@ export class JobsService {
 
   async complete(id: string): Promise<JobEntity> {
     const job = await this.findOne(id);
+    await this.gateSeeker(job.seekerId);
     if (job.status !== 'AWARDED') {
       throw new ConflictException('Only an awarded job can be completed.');
     }
@@ -328,16 +373,30 @@ export class JobsService {
   //  - Price is 1 token, like a booking accept — NOT the demo
   //    store / WalletsService.spend default of 5 coins. The
   //    pinned contract for this endpoint fixes 1 token.
-  //  - No double charge: the pair (seeker, provider) is charged
-  //    once, ever, however many jobs are revealed. The pair check
-  //    runs BEFORE the per-job cap, exactly as the demo store's
+  //  - No double charge while visibility lasts: the pair (seeker,
+  //    provider) is charged once per visibility window, however
+  //    many jobs are revealed. The pair check runs BEFORE the
+  //    per-job cap, exactly as the demo store's
   //    doReveal/exchangeNumbers return 'already' before 'full':
   //    a repeat reveal is free even on a full job, and consumes
   //    no cap slot. The @@unique([seekerId, providerId]) on
   //    ContactReveal is the database backstop.
+  //  - Expiry: phone visibility ends at the reveal time plus the
+  //    configured contactVisibilityDays, read from settings
+  //    INSIDE the transaction. A NULL expiresAt (a reveal from
+  //    before expiry existed) is grandfathered: visible forever.
+  //    An expired pair falls through to the charge path: the cap
+  //    counts only ACTIVE reveals for the job, the wallet is
+  //    charged 1 token under the normal rules, and the SAME pair
+  //    row is UPDATED (new expiresAt, this jobId, tokensCharged
+  //    1) — no second row is created, and the pair's payment
+  //    history stays in the one row. Expiry alone never
+  //    re-charges: only a re-reveal after expiry does, as a
+  //    normal charged reveal.
   //  - Per-job cap is 3 charged reveals, as the demo store defines
   //    it (job.revealCount >= 3). It counts ContactReveal rows
-  //    first attributed to this job; free repeats are not rows.
+  //    first attributed to this job whose visibility is still
+  //    active; expired rows and free repeats consume no slot.
   //  - The spend is the bookings-accept pattern: a conditional
   //    updateMany (balance >= 1) inside the transaction. A wallet
   //    that cannot cover the token matches nothing, the
@@ -366,7 +425,7 @@ export class JobsService {
       seekerId_providerId: { seekerId: job.seekerId, providerId: dto.providerId },
     };
     const existing = await this.prisma.contactReveal.findUnique({ where: pairWhere });
-    if (existing) {
+    if (existing && isRevealActive(existing)) {
       return toContactRevealEntity(
         existing,
         job.seeker.phone,
@@ -375,13 +434,29 @@ export class JobsService {
       );
     }
     try {
-      const created = await this.prisma.$transaction(async (tx) => {
-        const revealedCount = await tx.contactReveal.count({ where: { jobId: id } });
+      const outcome = await this.prisma.$transaction(async (tx) => {
+        const now = new Date();
+        // Re-check inside the transaction: a concurrent reveal
+        // may have activated the pair since the outer read.
+        const inTx = await tx.contactReveal.findUnique({ where: pairWhere });
+        if (inTx && isRevealActive(inTx)) {
+          return { row: inTx, alreadyRevealed: true };
+        }
+        const revealedCount = await tx.contactReveal.count({
+          where: {
+            jobId: id,
+            OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+          },
+        });
         if (revealedCount >= MAX_REVEALS_PER_JOB) {
           throw new ConflictException(
             `This job has already reached the maximum of ${MAX_REVEALS_PER_JOB} contact reveals.`,
           );
         }
+        const settings = await this.settings.getSettings(tx);
+        const expiresAt = new Date(
+          now.getTime() + settings.contactVisibilityDays * 24 * 60 * 60 * 1000,
+        );
         const spent = await tx.providerTokenWallet.updateMany({
           where: { providerId: dto.providerId, balance: { gte: REVEAL_TOKEN_COST } },
           data: { balance: { decrement: REVEAL_TOKEN_COST } },
@@ -391,32 +466,44 @@ export class JobsService {
             `Insufficient coins. Revealing a contact costs ${REVEAL_TOKEN_COST} token.`,
           );
         }
-        return tx.contactReveal.create({
+        if (inTx) {
+          // Expired pair: refresh the SAME row (unique pair
+          // constraint), re-attributing it to this job.
+          const row = await tx.contactReveal.update({
+            where: pairWhere,
+            data: { expiresAt, jobId: id, tokensCharged: REVEAL_TOKEN_COST },
+          });
+          return { row, alreadyRevealed: false };
+        }
+        const row = await tx.contactReveal.create({
           data: {
             providerId: dto.providerId,
             seekerId: job.seekerId,
             jobId: id,
             tokensCharged: REVEAL_TOKEN_COST,
+            expiresAt,
           },
         });
+        return { row, alreadyRevealed: false };
       });
       return toContactRevealEntity(
-        created,
+        outcome.row,
         job.seeker.phone,
-        false,
+        outcome.alreadyRevealed,
         await this.walletBalance(dto.providerId),
       );
     } catch (error) {
       // A concurrent reveal for the same pair won the race and hit
       // the unique pair constraint: the pair was charged once, so
-      // return that row free instead of surfacing a 500.
+      // return that row — free if its visibility is active, as a
+      // charged reveal otherwise — instead of surfacing a 500.
       if (isUniqueConstraintError(error)) {
         const raced = await this.prisma.contactReveal.findUnique({ where: pairWhere });
         if (raced) {
           return toContactRevealEntity(
             raced,
             job.seeker.phone,
-            true,
+            isRevealActive(raced),
             await this.walletBalance(dto.providerId),
           );
         }

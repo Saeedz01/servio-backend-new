@@ -7,6 +7,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import { SettingsService } from '../settings/settings.service.js';
 import { SuspensionService } from '../users/suspension.service.js';
 import type { CreateReportDto } from './dto/create-report.dto.js';
 import type { ListReportsQuery } from './dto/list-reports.dto.js';
@@ -25,16 +26,20 @@ import {
 @Injectable()
 export class ReportsService {
   private readonly suspension: SuspensionService;
+  private readonly settings: SettingsService;
 
   constructor(
     private readonly prisma: PrismaService,
     @Optional() suspension?: SuspensionService,
+    @Optional() settings?: SettingsService,
   ) {
     // Optional so unit tests can construct the service with only
     // the Prisma mock; in the app the module always provides the
-    // shared SuspensionService. The fallback uses the same Prisma
-    // client, so the strike logic is still the single shared one.
-    this.suspension = suspension ?? new SuspensionService(prisma);
+    // shared SuspensionService and SettingsService. The fallbacks
+    // use the same Prisma client, so the strike logic and the
+    // settings read are still the single shared ones.
+    this.settings = settings ?? new SettingsService(prisma);
+    this.suspension = suspension ?? new SuspensionService(prisma, this.settings);
   }
 
   // File a report. The checks run in this order, before any write:
@@ -156,10 +161,19 @@ export class ReportsService {
 
   // Decide a report. Only a PENDING report can be reviewed: a
   // second decision is a 409, so a report is counted at most
-  // once. On APPROVED the strike / suspension evaluation runs in
-  // the SAME transaction as the status update, so a failed
-  // review leaves no strike behind and a successful one cannot
-  // lose its suspension. On REJECTED only the status changes.
+  // once. The fast-path checks outside the transaction (404,
+  // admin 403, non-PENDING 409) run first, but they do not
+  // decide alone: inside the SAME transaction the report is
+  // CLAIMED atomically (updateMany on status PENDING — a
+  // concurrent review that already decided it claims 0 rows
+  // and gets a 409), the reported user's row is locked, and the
+  // strike / suspension evaluation runs with the status update,
+  // so a failed review leaves no strike behind and a successful
+  // one cannot lose its suspension. On REJECTED only the status
+  // changes. The row lock and claim are exercised with mocks
+  // only — no live database is reachable here, so concurrent
+  // review behaviour still needs a real-database check on
+  // Saeed's machine.
   async review(id: string, dto: ReviewReportDto): Promise<ReportEntity> {
     const existing = await this.prisma.userReport.findUnique({ where: { id } });
     if (!existing) {
@@ -169,15 +183,19 @@ export class ReportsService {
     if (existing.status !== 'PENDING') {
       throw new ConflictException('Only a pending report can be reviewed.');
     }
+    const reviewedAt = new Date();
     const updated = await this.prisma.$transaction(async (tx) => {
-      const row = await tx.userReport.update({
-        where: { id },
-        data: { status: dto.decision, reviewedBy: dto.adminId, reviewedAt: new Date() },
+      const claimed = await tx.userReport.updateMany({
+        where: { id, status: 'PENDING' },
+        data: { status: dto.decision, reviewedBy: dto.adminId, reviewedAt },
       });
-      if (dto.decision === 'APPROVED') {
-        await this.suspension.evaluateAfterApproval(existing.reportedUserId, tx);
+      if (claimed.count === 0) {
+        throw new ConflictException('Only a pending report can be reviewed.');
       }
-      return row;
+      if (dto.decision === 'APPROVED') {
+        await this.suspension.evaluateAfterApproval(existing.reportedUserId, tx, dto.adminId);
+      }
+      return { ...existing, status: dto.decision, reviewedBy: dto.adminId, reviewedAt };
     });
     return toReportEntity(updated);
   }
@@ -198,9 +216,11 @@ export class ReportsService {
 
   private async strikeContext(userId: string): Promise<StrikeContext> {
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    const settings = await this.settings.getSettings();
     return {
       approvedStrikes: await this.suspension.countStrikes(userId),
       suspendedUntil: user?.suspendedUntil ?? null,
+      suspensionDurationDays: settings.suspensionDurationDays,
     };
   }
 }

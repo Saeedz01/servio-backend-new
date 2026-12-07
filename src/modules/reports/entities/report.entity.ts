@@ -54,6 +54,11 @@ export interface ReportBookingSummary {
 export interface StrikeContext {
   approvedStrikes: number;
   suspendedUntil: Date | null;
+  // The CURRENT configured suspension duration in days, from
+  // PlatformSettings — not the snapshot applied to any one
+  // suspension. The strike threshold itself is fixed at 3 and
+  // is deliberately not part of this context.
+  suspensionDurationDays: number;
 }
 
 export interface ReportListItem extends ReportEntity {

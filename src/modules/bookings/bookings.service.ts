@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { ServioGateway } from '../../realtime/servio.gateway.js';
+import { SettingsService } from '../settings/settings.service.js';
 import { SuspensionService } from '../users/suspension.service.js';
 import type { CreateBookingDto } from './dto/create-booking.dto.js';
 import type { ListBookingsQuery } from './dto/list-bookings.dto.js';
@@ -45,17 +46,21 @@ const bookingInclude = {
 @Injectable()
 export class BookingsService {
   private readonly suspension: SuspensionService;
+  private readonly settings: SettingsService;
 
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly gateway?: ServioGateway,
     @Optional() suspension?: SuspensionService,
+    @Optional() settings?: SettingsService,
   ) {
     // Optional so unit tests can construct the service with only
     // the Prisma mock; in the app the module always provides the
-    // shared SuspensionService. The fallback uses the same Prisma
-    // client, so the strike logic is still the single shared one.
-    this.suspension = suspension ?? new SuspensionService(prisma);
+    // shared SuspensionService and SettingsService. The fallbacks
+    // use the same Prisma client, so the strike logic and the
+    // settings read are still the single shared ones.
+    this.settings = settings ?? new SettingsService(prisma);
+    this.suspension = suspension ?? new SuspensionService(prisma, this.settings);
   }
 
   async create(dto: CreateBookingDto): Promise<BookingEntity> {
@@ -68,7 +73,7 @@ export class BookingsService {
       throw new ForbiddenException('Only seekers can request a booking.');
     }
     // Strike suspension gate: an expired suspension is cleared
-    // first, then a seeker still inside the 7-day window is
+    // first, then a seeker still inside the suspension window is
     // refused with the suspension end time in the 403 body.
     // Reads and provider-side writes are never gated.
     const currentSeeker = await this.suspension.applyExpiryReset(seeker);
@@ -149,7 +154,12 @@ export class BookingsService {
   // Accept a pending booking: spend 1 token, unlock the contacts, and
   // open the conversation — all in one transaction. If the wallet
   // cannot cover the token, the conditional decrement matches nothing,
-  // the transaction fails, and the booking stays PENDING.
+  // the transaction fails, and the booking stays PENDING. The
+  // settings are read INSIDE the transaction, and phone visibility
+  // ends at the unlock time plus the configured
+  // contactVisibilityDays; the stored contactUnlocked flag stays
+  // true as the durable record for the messages gate and review
+  // eligibility, and never expires.
   async accept(id: string, dto: BookingActionDto): Promise<BookingEntity> {
     const existing = await this.prisma.booking.findUnique({
       where: { id },
@@ -172,9 +182,13 @@ export class BookingsService {
           `Insufficient coins. Accepting a booking costs ${ACCEPT_TOKEN_COST} token.`,
         );
       }
+      const settings = await this.settings.getSettings(tx);
+      const contactExpiresAt = new Date(
+        Date.now() + settings.contactVisibilityDays * 24 * 60 * 60 * 1000,
+      );
       const accepted = await tx.booking.update({
         where: { id },
-        data: { status: 'ACCEPTED', contactUnlocked: true },
+        data: { status: 'ACCEPTED', contactUnlocked: true, contactExpiresAt },
         include: bookingInclude,
       });
       await tx.conversation.create({

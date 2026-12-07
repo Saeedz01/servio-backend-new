@@ -222,7 +222,18 @@ async function main(): Promise<void> {
     }
   }
 
-  console.log('Seed done: 3 roles, 7 areas, 7 cities, 10 categories, 3 users, 2 services, provider wallet.');
+  // Platform settings: one row, keyed "platform". update is
+  // empty on purpose — an admin-changed duration must survive a
+  // re-seed, so re-running the seed never overwrites it. Only a
+  // missing row is created, with the documented defaults
+  // (7-day suspensions, 30-day contact visibility).
+  await prisma.platformSettings.upsert({
+    where: { key: 'platform' },
+    update: {},
+    create: { key: 'platform', suspensionDurationDays: 7, contactVisibilityDays: 30 },
+  });
+
+  console.log('Seed done: 3 roles, 7 areas, 7 cities, 10 categories, 3 users, 2 services, provider wallet, platform settings.');
 }
 
 await main()

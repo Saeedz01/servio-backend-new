@@ -19,6 +19,9 @@ function makePrismaMock() {
     bid: { findFirst: vi.fn() },
     review: { create: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
     reviewHelpfulVote: { findUnique: vi.fn(), create: vi.fn() },
+    userReport: { count: vi.fn().mockResolvedValue(0) },
+    suspensionHistory: { create: vi.fn() },
+    platformSettings: { findUnique: vi.fn().mockResolvedValue(null) },
     $transaction: vi.fn(),
   };
 }
@@ -246,7 +249,12 @@ describe('ReviewsService', () => {
   it('helpful: a new vote increments once, a repeat vote by the same seeker is a no-op', async () => {
     const prisma = makePrismaMock();
     prisma.review.findUnique.mockResolvedValue(reviewRow());
-    prisma.user.findUnique.mockResolvedValue({ id: 'seeker-2' });
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'seeker-2',
+      role: { role: 'seeker' },
+      suspendedUntil: null,
+      lastStrikeResetAt: null,
+    });
     prisma.reviewHelpfulVote.findUnique.mockResolvedValue(null);
     prisma.reviewHelpfulVote.create.mockResolvedValue({ id: 'vote-1' });
     prisma.review.update.mockResolvedValue(reviewRow({ helpfulCount: 1 }));
@@ -351,5 +359,32 @@ describe('ReviewsService', () => {
     prisma.review.create.mockResolvedValue(reviewRow());
     const created = await service.create(baseDto());
     expect(created.statement).toBe('Great work, on time.');
+  });
+
+  it('helpful: a suspended seeker cannot cast a new vote, but a repeat vote stays a no-op', async () => {
+    const prisma = makePrismaMock();
+    const until = new Date(Date.now() + 60_000);
+    prisma.review.findUnique.mockResolvedValue(reviewRow());
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'seeker-2',
+      role: { role: 'seeker' },
+      suspendedUntil: until,
+      lastStrikeResetAt: null,
+    });
+    prisma.reviewHelpfulVote.findUnique.mockResolvedValue(null);
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = new ReviewsService(prisma as unknown as PrismaService);
+
+    await expect(service.helpful('review-1', { seekerId: 'seeker-2' })).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    expect(prisma.reviewHelpfulVote.create).not.toHaveBeenCalled();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+
+    // A repeat vote by the same suspended seeker writes nothing
+    // and stays a no-op instead of a 403.
+    prisma.reviewHelpfulVote.findUnique.mockResolvedValue({ id: 'vote-1' });
+    const again = await service.helpful('review-1', { seekerId: 'seeker-2' });
+    expect(again.helpfulCount).toBe(0);
   });
 });

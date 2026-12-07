@@ -65,7 +65,7 @@ export class ReviewsService {
       throw new NotFoundException(`User "${dto.seekerId}" was not found.`);
     }
     // Strike suspension gate: an expired suspension is cleared
-    // first, then a seeker still inside the 7-day window is
+    // first, then a seeker still inside the suspension window is
     // refused with the suspension end time in the 403 body.
     const currentSeeker = await this.suspension.applyExpiryReset(seeker);
     this.suspension.assertNotSuspended(currentSeeker, seeker.role.role);
@@ -127,6 +127,11 @@ export class ReviewsService {
   // error, never a double count. A new vote creates the vote row
   // and increments helpfulCount in one transaction; the unique
   // (reviewId, seekerId) constraint is the backstop for a race.
+  // A strike-suspended seeker may not cast a NEW vote (403, with
+  // the suspension end time, after an expired suspension is
+  // cleared). The gate runs after the repeat-vote no-op check:
+  // a repeat vote writes nothing, so it stays a no-op even for a
+  // suspended seeker.
   async helpful(id: string, dto: HelpfulVoteDto): Promise<ReviewEntity> {
     const existing = await this.prisma.review.findUnique({
       where: { id },
@@ -135,7 +140,10 @@ export class ReviewsService {
     if (!existing) {
       throw new NotFoundException(`Review "${id}" was not found.`);
     }
-    const seeker = await this.prisma.user.findUnique({ where: { id: dto.seekerId } });
+    const seeker = await this.prisma.user.findUnique({
+      where: { id: dto.seekerId },
+      include: { role: true },
+    });
     if (!seeker) {
       throw new NotFoundException(`User "${dto.seekerId}" was not found.`);
     }
@@ -146,6 +154,8 @@ export class ReviewsService {
     if (alreadyVoted) {
       return toReviewEntity(existing);
     }
+    const currentSeeker = await this.suspension.applyExpiryReset(seeker);
+    this.suspension.assertNotSuspended(currentSeeker, seeker.role.role);
     try {
       const updated = await this.prisma.$transaction(async (tx) => {
         await tx.reviewHelpfulVote.create({

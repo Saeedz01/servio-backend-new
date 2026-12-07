@@ -68,6 +68,57 @@ enum ReportTargetType {
   SERVICE_REQUEST
 }
 
+enum SuspensionHistoryAction {
+  APPLIED
+  EXPIRED
+  REMOVED_EARLY
+}
+
+// The single admin-configurable platform settings row (key is
+// always "platform"). Holds ONLY the two durations: the strike
+// threshold is fixed at 3 (see SuspensionService.STRIKE_LIMIT)
+// and is deliberately not configurable here. If no row exists,
+// the code falls back to the in-code defaults (7 / 30 days) and
+// never auto-creates a row inside a request transaction; the
+// seed upserts the row with those defaults without overwriting
+// admin-changed values on re-seed.
+model PlatformSettings {
+  id                     String   @id @default(uuid()) @db.Uuid
+  key                    String   @unique @default("platform")
+  suspensionDurationDays Int      @map("suspension_duration_days")
+  contactVisibilityDays  Int      @map("contact_visibility_days")
+  updatedBy              String?  @map("updated_by") @db.Uuid
+  createdAt              DateTime @default(now()) @map("created_at")
+  updatedAt              DateTime @updatedAt @map("updated_at")
+
+  @@map("platform_settings")
+}
+
+// One row per strike-suspension lifecycle event. Manual
+// UserStatus toggles are NOT recorded here — only automatic
+// strike suspensions (APPLIED), their lazy expiry (EXPIRED)
+// and early removal by an admin (REMOVED_EARLY). Later settings
+// changes never alter existing rows: durationDays is the
+// snapshot applied at the time.
+model SuspensionHistory {
+  id             String                  @id @default(uuid()) @db.Uuid
+  userId         String                  @map("user_id") @db.Uuid
+  user           User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  action         SuspensionHistoryAction
+  reason         String
+  durationDays   Int?                    @map("duration_days")
+  approvedStrikes Int?                   @map("approved_strikes")
+  suspendedUntil DateTime?               @map("suspended_until")
+  adminId        String?                 @map("admin_id") @db.Uuid
+  // Set only on REMOVED_EARLY rows: when the admin lifted it.
+  removedAt      DateTime?               @map("removed_at")
+  createdAt      DateTime                @default(now()) @map("created_at")
+  updatedAt      DateTime                @updatedAt @map("updated_at")
+
+  @@index([userId, createdAt])
+  @@map("suspension_history")
+}
+
 model Role {
   id        String   @id @default(uuid()) @db.Uuid
   role      String   @unique
@@ -88,7 +139,8 @@ model User {
   role         Role          @relation(fields: [roleId], references: [id], onDelete: Restrict)
   status       UserStatus    @default(ACTIVE)
   // Strike suspension window (see SuspensionService): set to
-  // now + 7 days when a seeker reaches 3 approved reports. This
+  // now + the configured suspensionDurationDays when a seeker
+  // reaches 3 approved reports. This
   // is separate from `status`: UserStatus.SUSPENDED is set only
   // by the manual PATCH /users/:id toggle, never by strikes.
   suspendedUntil   DateTime?     @map("suspended_until")
@@ -107,6 +159,7 @@ model User {
   helpfulVotes ReviewHelpfulVote[]
   reportsFiledAgainst UserReport[] @relation("ReportsAgainst")
   reportsReviewed     UserReport[] @relation("ReportsReviewed")
+  suspensionHistory   SuspensionHistory[]
   createdAt    DateTime      @default(now()) @map("created_at")
   updatedAt    DateTime      @updatedAt @map("updated_at")
 
@@ -231,6 +284,13 @@ model Booking {
   // True once the provider accepts (spending 1 token): both phone
   // numbers are then shown, and messages for the booking are open.
   contactUnlocked Boolean       @default(false) @map("contact_unlocked")
+  // When phone visibility from this unlock ends (unlock time +
+  // contactVisibilityDays). NULL means the unlock predates expiry
+  // (grandfathered): phones stay visible forever. The stored
+  // contactUnlocked boolean is the durable record for the messages
+  // gate and review eligibility and is never cleared on expiry;
+  // only phone visibility in booking responses expires.
+  contactExpiresAt DateTime?     @map("contact_expires_at")
   conversation    Conversation?
   reviews         Review[]
   reports         UserReport[]
@@ -337,11 +397,18 @@ model ContactReveal {
   jobId         String?  @map("job_id") @db.Uuid
   job           Job?     @relation(fields: [jobId], references: [id], onDelete: SetNull)
   tokensCharged Int      @default(1) @map("tokens_charged")
+  // When phone visibility from this reveal ends (reveal time +
+  // contactVisibilityDays). NULL means the reveal predates expiry
+  // (grandfathered): the number stays visible forever. Expiry
+  // bounds phone visibility only; the row is never deleted and a
+  // re-reveal after expiry follows the normal charge rules.
+  expiresAt     DateTime? @map("expires_at")
   createdAt     DateTime @default(now()) @map("created_at")
   updatedAt     DateTime @updatedAt @map("updated_at")
 
   @@unique([seekerId, providerId])
   @@index([jobId])
+  @@index([expiresAt])
   @@map("contact_reveals")
 }
 
@@ -399,8 +466,8 @@ model ReviewHelpfulVote {
 }
 
 // A provider's report about a seeker, decided by an admin. Three
-// APPROVED reports suspend the seeker for 7 days (see
-// SuspensionService); there is no separate Strike table and no
+// APPROVED reports suspend the seeker for the configured
+// suspensionDurationDays (see SuspensionService); there is no separate Strike table and no
 // strike counter column — strikes are counted from APPROVED rows
 // here, after the reported user's lastStrikeResetAt.
 //

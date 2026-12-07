@@ -12,7 +12,13 @@ import { PrismaService } from '../../prisma/prisma.service.js';
 import type { CreateUserDto } from './dto/create-user.dto.js';
 import type { UpdateUserDto } from './dto/update-user.dto.js';
 import type { LoginDto } from './dto/login.dto.js';
+import type { LiftSuspensionDto } from './dto/lift-suspension.dto.js';
 import { toUserEntity, type UserEntity } from './entities/user.entity.js';
+import {
+  SUSPENSION_REMOVED_EARLY_REASON,
+  toSuspensionHistoryEntity,
+  type SuspensionHistoryEntity,
+} from './entities/suspension-history.entity.js';
 import { SuspensionService } from './suspension.service.js';
 
 // Always load the role and the provider row together with a user, so
@@ -69,12 +75,15 @@ export class UsersService {
   }
 
   // Phone + password login. Wrong phone or wrong password both give the
-  // same 401, so nobody can tell which part was wrong. Login is
-  // NEVER blocked by a strike suspension: after the credentials
-  // check, an expired suspension is cleared (so the response
-  // reports the fresh state) and the response carries isSuspended
-  // + suspendedUntil for the client to act on. Providers and
-  // admins always get isSuspended false (see toUserEntity).
+  // same 401, so nobody can tell which part was wrong. After the
+  // credentials check, an expired suspension is cleared (so the
+  // response reports the fresh state) — and a seeker still inside
+  // a STRIKE suspension is DENIED with a 403 carrying the reason,
+  // the suspension end, the current configured duration and the
+  // strike count. A manual UserStatus.SUSPENDED never denies
+  // login: the provider availability toggle uses that status, and
+  // denying login would trap providers. Providers and admins are
+  // never strike-suspended (see SuspensionService).
   async login(dto: LoginDto): Promise<UserEntity> {
     const user = await this.prisma.user.findUnique({
       where: { phone: dto.phone },
@@ -88,7 +97,19 @@ export class UsersService {
       throw new UnauthorizedException('Invalid phone number or password.');
     }
     const current = await this.suspension.applyExpiryReset(user);
-    return toUserEntity({ ...user, suspendedUntil: current.suspendedUntil });
+    const denial = await this.suspension.suspensionDenial(current, user.role.role);
+    if (denial) {
+      throw new ForbiddenException({
+        message: 'This account is suspended because of approved reports.',
+        code: 'ACCOUNT_SUSPENDED',
+        reason: denial.reason,
+        suspendedUntil: denial.suspendedUntil.toISOString(),
+        suspensionDurationDays: denial.durationDays,
+        approvedStrikes: denial.approvedStrikes,
+      });
+    }
+    const approvedStrikes = await this.suspension.countStrikes(user.id);
+    return toUserEntity({ ...user, suspendedUntil: current.suspendedUntil }, approvedStrikes);
   }
 
   async findAll(): Promise<UserEntity[]> {
@@ -96,7 +117,10 @@ export class UsersService {
       include: userInclude,
       orderBy: { createdAt: 'desc' },
     });
-    return users.map(toUserEntity);
+    // One strike count per user (N+1, accepted: see user.entity.ts).
+    return Promise.all(
+      users.map(async (user) => toUserEntity(user, await this.suspension.countStrikes(user.id))),
+    );
   }
 
   async findOne(id: string): Promise<UserEntity> {
@@ -104,7 +128,11 @@ export class UsersService {
     if (!user) {
       throw new NotFoundException(`User "${id}" was not found.`);
     }
-    return toUserEntity(user);
+    // GET /users/:id stays UNGATED: it always returns the user,
+    // suspended or not — the frontend suspension screen depends
+    // on reading isSuspended / suspendedUntil from this response.
+    const approvedStrikes = await this.suspension.countStrikes(id);
+    return toUserEntity(user, approvedStrikes);
   }
 
   async update(id: string, dto: UpdateUserDto): Promise<UserEntity> {
@@ -153,6 +181,108 @@ export class UsersService {
       }
     }
     return this.findOne(id);
+  }
+
+  // Lift a strike suspension early, by an admin. Order of checks:
+  // unknown user 404, non-admin 403, not currently strike-
+  // suspended 409. The lift itself is ONE transaction with a
+  // conditional update (suspendedUntil still in the future), so
+  // a suspension that expired between the check and the write
+  // also ends in a 409 instead of a spurious lift. The lift
+  // clears suspendedUntil only: lastStrikeResetAt is UNTOUCHED,
+  // so the strike count is preserved and the same strikes can
+  // suspend again; the user status is NOT changed. A
+  // REMOVED_EARLY history row is recorded in the same
+  // transaction, carrying the old suspendedUntil, the current
+  // strike count, the duration snapshot from the latest APPLIED
+  // row (or null when there is none), and the lifting admin.
+  // Manual-SUSPENDED users (no suspendedUntil) get a 409 here:
+  // their status is changed only through PATCH /users/:id.
+  async liftSuspension(id: string, dto: LiftSuspensionDto): Promise<UserEntity> {
+    const user = await this.prisma.user.findUnique({
+      where: { id },
+      include: { role: true },
+    });
+    if (!user) {
+      throw new NotFoundException(`User "${id}" was not found.`);
+    }
+    await this.requireAdmin(dto.adminId);
+    if (!this.suspension.isSuspended(user, user.role.role)) {
+      throw new ConflictException(
+        'Only a user currently suspended because of approved reports can have the suspension lifted.',
+      );
+    }
+    const now = new Date();
+    await this.prisma.$transaction(async (tx) => {
+      const current = await tx.user.findUnique({ where: { id } });
+      if (
+        !current ||
+        !current.suspendedUntil ||
+        current.suspendedUntil.getTime() <= now.getTime()
+      ) {
+        throw new ConflictException(
+          'Only a user currently suspended because of approved reports can have the suspension lifted.',
+        );
+      }
+      const approvedStrikes = await this.suspension.countStrikes(id, tx);
+      const latestApplied = await tx.suspensionHistory.findFirst({
+        where: { userId: id, action: 'APPLIED' },
+        orderBy: { createdAt: 'desc' },
+      });
+      const lifted = await tx.user.updateMany({
+        where: { id, suspendedUntil: { gt: now } },
+        data: { suspendedUntil: null },
+      });
+      if (lifted.count < 1) {
+        throw new ConflictException(
+          'Only a user currently suspended because of approved reports can have the suspension lifted.',
+        );
+      }
+      await tx.suspensionHistory.create({
+        data: {
+          userId: id,
+          action: 'REMOVED_EARLY',
+          reason: SUSPENSION_REMOVED_EARLY_REASON,
+          durationDays: latestApplied?.durationDays ?? null,
+          approvedStrikes,
+          suspendedUntil: current.suspendedUntil,
+          adminId: dto.adminId,
+          removedAt: now,
+        },
+      });
+    });
+    return this.findOne(id);
+  }
+
+  // A user's suspension history, newest first, for an admin. No
+  // pagination: history rows are few per user by construction.
+  // Only strike suspensions appear — manual status toggles are
+  // never recorded (see suspension-history.entity.ts).
+  async suspensionHistory(id: string, adminId: string): Promise<SuspensionHistoryEntity[]> {
+    const user = await this.prisma.user.findUnique({ where: { id } });
+    if (!user) {
+      throw new NotFoundException(`User "${id}" was not found.`);
+    }
+    await this.requireAdmin(adminId);
+    const rows = await this.prisma.suspensionHistory.findMany({
+      where: { userId: id },
+      orderBy: { createdAt: 'desc' },
+    });
+    return rows.map(toSuspensionHistoryEntity);
+  }
+
+  // The admin check for the lift / history paths: the
+  // caller-supplied adminId must name an existing user whose role
+  // is admin. Anything else is a 403. Id-based identity, NOT
+  // authentication — see the caveat in SettingsService.
+  private async requireAdmin(adminId: string): Promise<void> {
+    const admin = await this.prisma.user.findUnique({
+      where: { id: adminId },
+      include: { role: true },
+    });
+    if (!admin || admin.role.role !== 'admin') {
+      throw new ForbiddenException('Only admins can perform this action.');
+    }
   }
 
   async remove(id: string): Promise<UserEntity> {

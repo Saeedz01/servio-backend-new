@@ -11,6 +11,8 @@ function makePrismaMock() {
     provider: { findUnique: vi.fn() },
     conversation: { findMany: vi.fn(), findUnique: vi.fn() },
     message: { findMany: vi.fn(), create: vi.fn(), updateMany: vi.fn() },
+    userReport: { count: vi.fn().mockResolvedValue(0) },
+    suspensionHistory: { create: vi.fn() },
   };
 }
 

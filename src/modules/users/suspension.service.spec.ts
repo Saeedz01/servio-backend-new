@@ -16,6 +16,9 @@ function makePrismaMock() {
   return {
     user: { findUnique: vi.fn(), update: vi.fn() },
     userReport: { count: vi.fn() },
+    suspensionHistory: { create: vi.fn() },
+    platformSettings: { findUnique: vi.fn().mockResolvedValue(null) },
+    $queryRaw: vi.fn(),
   };
 }
 
@@ -65,7 +68,10 @@ describe('SuspensionService', () => {
   it('applyExpiryReset: clears an expired suspension and restarts the window at the old end', async () => {
     const prisma = makePrismaMock();
     const expiredUntil = new Date(Date.now() - 1000);
+    prisma.user.findUnique.mockResolvedValue({ lastStrikeResetAt: null });
+    prisma.userReport.count.mockResolvedValue(2);
     prisma.user.update.mockResolvedValue({});
+    prisma.suspensionHistory.create.mockResolvedValue({});
     const service = new SuspensionService(prisma as unknown as PrismaService);
 
     const reset = await service.applyExpiryReset(
@@ -78,6 +84,20 @@ describe('SuspensionService', () => {
     expect(prisma.user.update).toHaveBeenCalledWith({
       where: { id: 'seeker-1' },
       data: { suspendedUntil: null, lastStrikeResetAt: expiredUntil },
+    });
+    // The expiry is recorded, with the strike count from BEFORE
+    // the reset and the old suspension end.
+    expect(prisma.suspensionHistory.create).toHaveBeenCalledWith({
+      data: {
+        userId: 'seeker-1',
+        action: 'EXPIRED',
+        reason: 'SUSPENSION_EXPIRED',
+        durationDays: null,
+        approvedStrikes: 2,
+        suspendedUntil: expiredUntil,
+        adminId: null,
+        removedAt: null,
+      },
     });
   });
 
@@ -104,6 +124,7 @@ describe('SuspensionService', () => {
     const twice = await service.applyExpiryReset(once, txOf(prisma));
     expect(twice.suspendedUntil).toBeNull();
     expect(prisma.user.update).toHaveBeenCalledTimes(1);
+    expect(prisma.suspensionHistory.create).toHaveBeenCalledTimes(1);
   });
 
   it('isSuspended / assertNotSuspended: only seekers inside the window, with the end time in the 403', () => {
@@ -207,5 +228,86 @@ describe('SuspensionService', () => {
     expect(result).toBeNull();
     expect(prisma.userReport.count).not.toHaveBeenCalled();
     expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('evaluateAfterApproval: uses the configured duration, locks the user row, and records APPLIED history', async () => {
+    const prisma = makePrismaMock();
+    const before = Date.now();
+    prisma.user.findUnique.mockResolvedValue(suspendedUser({ suspendedUntil: null }));
+    prisma.userReport.count.mockResolvedValue(STRIKE_LIMIT);
+    prisma.user.update.mockResolvedValue({});
+    prisma.suspensionHistory.create.mockResolvedValue({});
+    prisma.platformSettings.findUnique.mockResolvedValue({
+      suspensionDurationDays: 14,
+      contactVisibilityDays: 30,
+      updatedAt: new Date(),
+      updatedBy: 'admin-1',
+    });
+    const service = new SuspensionService(prisma as unknown as PrismaService);
+
+    await service.evaluateAfterApproval('seeker-1', txOf(prisma), 'admin-1');
+
+    // The row lock ran, as a FOR UPDATE select on the user.
+    expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+    const lockSql = (prisma.$queryRaw.mock.calls[0][0] as unknown as string[]).join('');
+    expect(lockSql).toContain('FOR UPDATE');
+    const updateArg = prisma.user.update.mock.calls[0][0] as {
+      data: { suspendedUntil: Date };
+    };
+    const until = updateArg.data.suspendedUntil.getTime();
+    expect(until - before).toBeGreaterThanOrEqual(14 * 24 * 60 * 60 * 1000 - 5000);
+    expect(until - before).toBeLessThanOrEqual(14 * 24 * 60 * 60 * 1000 + 5000);
+    expect(prisma.suspensionHistory.create).toHaveBeenCalledWith({
+      data: {
+        userId: 'seeker-1',
+        action: 'APPLIED',
+        reason: 'AUTOMATIC_SUSPENSION_3_STRIKES',
+        durationDays: 14,
+        approvedStrikes: STRIKE_LIMIT,
+        suspendedUntil: updateArg.data.suspendedUntil,
+        adminId: 'admin-1',
+        removedAt: null,
+      },
+    });
+  });
+
+  it('suspensionDenial: returns denial data for a suspended seeker only, with the current duration and strike count', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue({ lastStrikeResetAt: null });
+    prisma.userReport.count.mockResolvedValue(3);
+    prisma.platformSettings.findUnique.mockResolvedValue({
+      suspensionDurationDays: 10,
+      contactVisibilityDays: 30,
+      updatedAt: new Date(),
+      updatedBy: 'admin-1',
+    });
+    const service = new SuspensionService(prisma as unknown as PrismaService);
+    const future = new Date(Date.now() + 60_000);
+
+    const denial = await service.suspensionDenial(
+      { id: 's', suspendedUntil: future, lastStrikeResetAt: null },
+      'seeker',
+    );
+    expect(denial).toEqual({
+      reason: 'STRIKE_SUSPENSION',
+      suspendedUntil: future,
+      durationDays: 10,
+      approvedStrikes: 3,
+    });
+
+    // Providers, admins and unsuspended seekers cost no reads.
+    expect(
+      await service.suspensionDenial(
+        { id: 's', suspendedUntil: future, lastStrikeResetAt: null },
+        'provider',
+      ),
+    ).toBeNull();
+    expect(
+      await service.suspensionDenial(
+        { id: 's', suspendedUntil: null, lastStrikeResetAt: null },
+        'seeker',
+      ),
+    ).toBeNull();
+    expect(prisma.userReport.count).toHaveBeenCalledTimes(1);
   });
 });

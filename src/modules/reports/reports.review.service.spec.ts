@@ -21,8 +21,12 @@ function makePrismaMock() {
       findMany: vi.fn(),
       findUnique: vi.fn(),
       update: vi.fn(),
+      updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       count: vi.fn(),
     },
+    suspensionHistory: { create: vi.fn() },
+    platformSettings: { findUnique: vi.fn().mockResolvedValue(null) },
+    $queryRaw: vi.fn(),
     $transaction: vi.fn(),
   };
 }
@@ -129,11 +133,31 @@ describe('ReportsService review', () => {
     expect(items[0].booking).toBeNull();
     expect(items[0].strikeContext.approvedStrikes).toBe(0);
     expect(items[0].strikeContext.suspendedUntil).toBeNull();
+    expect(items[0].strikeContext.suspensionDurationDays).toBe(7);
     expect(prisma.userReport.findMany).toHaveBeenCalledWith({
       where: { status: 'PENDING' },
       include: expect.anything(),
       orderBy: { createdAt: 'desc' },
     });
+  });
+
+  it('findAll: strike context carries the configured suspension duration', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockImplementation(userLookupMock());
+    prisma.userReport.findMany.mockResolvedValue([detailRow()]);
+    prisma.userReport.count.mockResolvedValue(1);
+    prisma.platformSettings.findUnique.mockResolvedValue({
+      suspensionDurationDays: 21,
+      contactVisibilityDays: 30,
+      updatedAt: new Date(),
+      updatedBy: ADMIN_ID,
+    });
+    const service = makeService(prisma);
+
+    const items = await service.findAll({ adminId: ADMIN_ID });
+
+    expect(items[0].strikeContext.suspensionDurationDays).toBe(21);
+    expect(items[0].strikeContext.approvedStrikes).toBe(1);
   });
 
   it('findAll: includes booking details for a SERVICE_REQUEST report', async () => {
@@ -210,8 +234,10 @@ describe('ReportsService review', () => {
     expect(reviewed.reviewedBy).toBe(ADMIN_ID);
     expect(reviewed.reviewedAt).not.toBeNull();
     expect(prisma.$transaction).toHaveBeenCalledTimes(1);
-    expect(prisma.userReport.update).toHaveBeenCalledWith({
-      where: { id: 'report-1' },
+    // The report is CLAIMED atomically inside the transaction:
+    // only a row still PENDING is decided.
+    expect(prisma.userReport.updateMany).toHaveBeenCalledWith({
+      where: { id: 'report-1', status: 'PENDING' },
       data: { status: 'APPROVED', reviewedBy: ADMIN_ID, reviewedAt: expect.any(Date) },
     });
     // The suspension write happened inside the same transaction.
@@ -219,6 +245,33 @@ describe('ReportsService review', () => {
       where: { id: SEEKER_ID },
       data: { suspendedUntil: expect.any(Date) },
     });
+    // And an APPLIED history row was recorded with the reviewer.
+    expect(prisma.suspensionHistory.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        userId: SEEKER_ID,
+        action: 'APPLIED',
+        reason: 'AUTOMATIC_SUSPENSION_3_STRIKES',
+        durationDays: 7,
+        approvedStrikes: 3,
+        adminId: ADMIN_ID,
+      }),
+    });
+  });
+
+  it('review: a concurrent review that already decided the report claims nothing and gets a 409', async () => {
+    const prisma = makePrismaMock();
+    prisma.userReport.findUnique.mockResolvedValue(reportRow());
+    prisma.user.findUnique.mockImplementation(userLookupMock());
+    prisma.userReport.updateMany.mockResolvedValue({ count: 0 });
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = makeService(prisma);
+
+    await expect(
+      service.review('report-1', { adminId: ADMIN_ID, decision: 'APPROVED' }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(prisma.userReport.count).not.toHaveBeenCalled();
+    expect(prisma.user.update).not.toHaveBeenCalled();
+    expect(prisma.suspensionHistory.create).not.toHaveBeenCalled();
   });
 
   it('review: rejecting changes only the status and creates no strike', async () => {

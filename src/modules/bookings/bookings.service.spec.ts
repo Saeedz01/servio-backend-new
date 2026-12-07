@@ -8,7 +8,11 @@ import { BookingsService } from './bookings.service.js';
 import type { PrismaService } from '../../prisma/prisma.service.js';
 import type { ServioGateway } from '../../realtime/servio.gateway.js';
 import { createBookingSchema } from './dto/create-booking.dto.js';
-import { MASKED_PHONE } from './entities/booking.entity.js';
+import {
+  MASKED_PHONE,
+  isBookingContactVisible,
+  toBookingEntity,
+} from './entities/booking.entity.js';
 
 // A fake PrismaService: every database method is a vi.fn() the test
 // controls. No real database is touched.
@@ -19,6 +23,9 @@ function makePrismaMock() {
     booking: { create: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
     providerTokenWallet: { updateMany: vi.fn() },
     conversation: { create: vi.fn() },
+    userReport: { count: vi.fn().mockResolvedValue(0) },
+    suspensionHistory: { create: vi.fn() },
+    platformSettings: { findUnique: vi.fn().mockResolvedValue(null) },
     $transaction: vi.fn(),
   };
 }
@@ -43,6 +50,7 @@ function bookingRow(overrides: Record<string, unknown> = {}) {
     neededAt: new Date(),
     status: 'PENDING',
     contactUnlocked: false,
+    contactExpiresAt: null,
     createdAt: new Date(),
     updatedAt: new Date(),
     seeker: { id: 'seeker-1', name: 'Ayesha', phone: '0300-1111111' },
@@ -331,5 +339,75 @@ describe('BookingsService', () => {
         'Note must be at most 500 characters.',
       );
     }
+  });
+
+  it('accept: writes contactExpiresAt from the configured visibility, keeps the stored unlock flag, and shows phones while unexpired', async () => {
+    const prisma = makePrismaMock();
+    const gateway = makeGatewayMock();
+    const before = Date.now();
+    prisma.platformSettings.findUnique.mockResolvedValue({
+      suspensionDurationDays: 7,
+      contactVisibilityDays: 10,
+      updatedAt: new Date(),
+      updatedBy: 'admin-1',
+    });
+    prisma.booking.findUnique.mockResolvedValue(bookingRow());
+    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 1 });
+    prisma.booking.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
+      bookingRow({ status: 'ACCEPTED', ...data }),
+    );
+    prisma.conversation.create.mockResolvedValue({ id: 'conversation-1' });
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = new BookingsService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as ServioGateway,
+    );
+
+    const accepted = await service.accept('booking-1', { providerId: 'provider-1' });
+
+    const updateArg = prisma.booking.update.mock.calls[0][0] as {
+      data: { contactUnlocked: boolean; contactExpiresAt: Date };
+    };
+    expect(updateArg.data.contactUnlocked).toBe(true);
+    const expiresAt = updateArg.data.contactExpiresAt.getTime();
+    expect(expiresAt - before).toBeGreaterThanOrEqual(10 * 24 * 60 * 60 * 1000 - 5000);
+    expect(expiresAt - before).toBeLessThanOrEqual(10 * 24 * 60 * 60 * 1000 + 5000);
+    expect(accepted.contactUnlocked).toBe(true);
+    expect(accepted.contactExpiresAt).toEqual(updateArg.data.contactExpiresAt);
+    expect(accepted.seeker?.phone).toBe('0300-1111111');
+    expect(accepted.service?.providerPhone).toBe('0300-2222222');
+  });
+
+  it('booking entity: phones mask after expiry, stay visible when grandfathered (NULL expiry), and keep the stored flag', () => {
+    const past = new Date(Date.now() - 1000);
+    const future = new Date(Date.now() + 60_000);
+
+    const expired = toBookingEntity(
+      bookingRow({ contactUnlocked: true, contactExpiresAt: past }),
+    );
+    expect(expired.contactUnlocked).toBe(true);
+    expect(expired.contactExpiresAt).toEqual(past);
+    expect(expired.seeker?.phone).toBe(MASKED_PHONE);
+    expect(expired.service?.providerPhone).toBe(MASKED_PHONE);
+    expect(isBookingContactVisible({ contactUnlocked: true, contactExpiresAt: past })).toBe(false);
+
+    const active = toBookingEntity(
+      bookingRow({ contactUnlocked: true, contactExpiresAt: future }),
+    );
+    expect(active.seeker?.phone).toBe('0300-1111111');
+    expect(isBookingContactVisible({ contactUnlocked: true, contactExpiresAt: future })).toBe(true);
+
+    // NULL expiry = grandfathered: visible forever, whatever the
+    // current settings say — the row is never rewritten.
+    const grandfathered = toBookingEntity(
+      bookingRow({ contactUnlocked: true, contactExpiresAt: null }),
+    );
+    expect(grandfathered.seeker?.phone).toBe('0300-1111111');
+    expect(isBookingContactVisible({ contactUnlocked: true, contactExpiresAt: null })).toBe(true);
+
+    const locked = toBookingEntity(
+      bookingRow({ contactUnlocked: false, contactExpiresAt: null }),
+    );
+    expect(locked.seeker?.phone).toBe(MASKED_PHONE);
   });
 });
