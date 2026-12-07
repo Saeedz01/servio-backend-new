@@ -75,18 +75,26 @@ enum SuspensionHistoryAction {
 }
 
 // The single admin-configurable platform settings row (key is
-// always "platform"). Holds ONLY the two durations: the strike
+// always "platform"). Holds the two durations plus the two
+// provider service-profile subcategory limits: the strike
 // threshold is fixed at 3 (see SuspensionService.STRIKE_LIMIT)
 // and is deliberately not configurable here. If no row exists,
-// the code falls back to the in-code defaults (7 / 30 days) and
-// never auto-creates a row inside a request transaction; the
-// seed upserts the row with those defaults without overwriting
-// admin-changed values on re-seed.
+// the code falls back to the in-code defaults (7 / 30 days,
+// 10 / 5 subcategories) and never auto-creates a row inside a
+// request transaction; the seed upserts the row with those
+// defaults without overwriting admin-changed values on re-seed.
 model PlatformSettings {
   id                     String   @id @default(uuid()) @db.Uuid
   key                    String   @unique @default("platform")
   suspensionDurationDays Int      @map("suspension_duration_days")
   contactVisibilityDays  Int      @map("contact_visibility_days")
+  // Per-category subcategory caps for a provider's service
+  // profile: how many subcategories the PRIMARY category may
+  // hold, and how many each SECONDARY category may hold.
+  // Validated at profile write time only; changing them never
+  // rewrites existing profiles.
+  maxPrimarySubcategories   Int @map("max_primary_subcategories")
+  maxSecondarySubcategories Int @map("max_secondary_subcategories")
   updatedBy              String?  @map("updated_by") @db.Uuid
   createdAt              DateTime @default(now()) @map("created_at")
   updatedAt              DateTime @updatedAt @map("updated_at")
@@ -180,6 +188,7 @@ model Provider {
   contactReveals ContactReveal[]
   reviews     Review[]
   reportsFiled UserReport[] @relation("ReportsFiled")
+  providerServices ProviderService[]
   createdAt   DateTime             @default(now()) @map("created_at")
   updatedAt   DateTime             @updatedAt @map("updated_at")
 
@@ -207,6 +216,8 @@ model ServiceCategory {
   isActive    Boolean   @default(true) @map("is_active")
   services    Service[]
   jobs        Job[]
+  subcategories ServiceSubcategory[]
+  providerServices ProviderService[]
   createdAt   DateTime  @default(now()) @map("created_at")
   updatedAt   DateTime  @updatedAt @map("updated_at")
 
@@ -223,6 +234,69 @@ model ServiceArea {
   updatedAt DateTime  @updatedAt @map("updated_at")
 
   @@map("service_areas")
+}
+
+// A subcategory belongs to exactly ONE main category (its
+// mainCategoryId, Restrict on delete). Seed-managed, like the
+// main categories: read-only through the API, no write
+// endpoints. Names are unique only within their main category
+// (the composite unique index also serves lookups by main
+// category, so no separate index on mainCategoryId is added).
+// There is deliberately no slug / nameRoman / description /
+// isActive here: the spec structure is id, mainCategoryId,
+// name and timestamps only.
+model ServiceSubcategory {
+  id             String          @id @default(uuid()) @db.Uuid
+  mainCategoryId String          @map("main_category_id") @db.Uuid
+  mainCategory   ServiceCategory @relation(fields: [mainCategoryId], references: [id], onDelete: Restrict)
+  name           String
+  createdAt      DateTime        @default(now()) @map("created_at")
+  updatedAt      DateTime        @updatedAt @map("updated_at")
+
+  @@unique([mainCategoryId, name])
+  @@map("service_subcategories")
+}
+
+// ONE ROW PER (provider x main category): this table IS the
+// category-assignment table for a provider's service profile.
+// There are no separate ProviderServiceCategory /
+// ProviderServiceSubcategory join tables. The subcategories a
+// provider offers under the row's main category are stored on
+// the row itself, as subcategoryIds (an array of
+// ServiceSubcategory ids).
+//
+// DENORMALIZATION JUSTIFICATION: array elements cannot carry a
+// foreign-key constraint, and the only normalized shape would
+// be the banned join table. Integrity is therefore enforced in
+// validated service code, in one transaction per write (see
+// ProviderServicesService): the category must exist, every id
+// must exist in service_subcategories, every subcategory's
+// mainCategoryId must equal the row's categoryId, no duplicates
+// are allowed in the array, the array length must fit the
+// applicable admin limit, at most 3 rows per provider, and
+// exactly one row per provider is primary. Unique violations
+// surface as conflicts.
+//
+// The at-most-one-primary rule has a database backstop Prisma
+// cannot declare: a partial unique index in the migration SQL
+// (CREATE UNIQUE INDEX ... WHERE is_primary). It is not
+// deferrable, so writes demote existing primaries before
+// promoting the new one, inside the same transaction.
+model ProviderService {
+  id             String          @id @default(uuid()) @db.Uuid
+  providerId     String          @map("provider_id") @db.Uuid
+  provider       Provider        @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  categoryId     String          @map("category_id") @db.Uuid
+  category       ServiceCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  subcategoryIds String[]        @default([]) @map("subcategory_ids")
+  isPrimary      Boolean         @default(false) @map("is_primary")
+  services       Service[]
+  createdAt      DateTime        @default(now()) @map("created_at")
+  updatedAt      DateTime        @updatedAt @map("updated_at")
+
+  @@unique([providerId, categoryId])
+  @@index([categoryId])
+  @@map("provider_services")
 }
 
 // City filter for the Karigar search. Seeded with the same 7
@@ -256,6 +330,16 @@ model Service {
   status        ServiceStatus   @default(DRAFT)
   categoryId    String          @map("category_id") @db.Uuid
   category      ServiceCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  // The provider_services row this service belongs to, when it
+  // was created from (or linked to) a service-profile row. The
+  // link must agree with this row: the profile row's provider
+  // and category must equal this service's providerId and
+  // categoryId (enforced in ServicesService). Null for services
+  // created before profiles existed, and when the profile row is
+  // deleted the link is cleared (SetNull) instead of deleting
+  // the service.
+  providerServiceId String?          @map("provider_service_id") @db.Uuid
+  providerService   ProviderService? @relation(fields: [providerServiceId], references: [id], onDelete: SetNull)
   specialty     String[]        @default([])
   serviceAreaId String          @map("service_area_id") @db.Uuid
   serviceArea   ServiceArea     @relation(fields: [serviceAreaId], references: [id], onDelete: Restrict)
@@ -265,6 +349,7 @@ model Service {
   createdAt     DateTime        @default(now()) @map("created_at")
   updatedAt     DateTime        @updatedAt @map("updated_at")
 
+  @@index([providerServiceId])
   @@map("services")
 }
 

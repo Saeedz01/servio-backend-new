@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
@@ -20,6 +21,7 @@ import {
   type SuspensionHistoryEntity,
 } from './entities/suspension-history.entity.js';
 import { SuspensionService } from './suspension.service.js';
+import { ProviderServicesService } from '../provider-services/provider-services.service.js';
 
 // Always load the role and the provider row together with a user, so
 // the response can show the role name and the profile picture.
@@ -28,20 +30,31 @@ const userInclude = { role: true, provider: true } as const;
 @Injectable()
 export class UsersService {
   private readonly suspension: SuspensionService;
+  private readonly providerServices: ProviderServicesService;
 
   constructor(
     private readonly prisma: PrismaService,
     @Optional() suspension?: SuspensionService,
+    @Optional() providerServices?: ProviderServicesService,
   ) {
     // Optional so unit tests can construct the service with only
     // the Prisma mock; in the app the module always provides the
-    // shared SuspensionService. The fallback uses the same Prisma
-    // client, so the strike logic is still the single shared one.
+    // shared SuspensionService and ProviderServicesService. The
+    // fallbacks use the same Prisma client, so the strike logic
+    // and the profile logic are still the single shared ones.
     this.suspension = suspension ?? new SuspensionService(prisma);
+    this.providerServices = providerServices ?? new ProviderServicesService(prisma);
   }
 
   // Register a new user. The phone number must be unique. When the role
   // is "provider", a provider row is created in the same step.
+  // When a serviceProfile payload is present (providers only),
+  // the user, provider row, wallet AND profile rows are created
+  // in ONE transaction: any failure (unknown category or
+  // subcategory, limit violation, duplicate assignment) rolls
+  // everything back, so no partial or duplicate records remain.
+  // Without a serviceProfile, registration is exactly the
+  // single create it always was.
   async register(dto: CreateUserDto): Promise<UserEntity> {
     const existing = await this.prisma.user.findUnique({ where: { phone: dto.phone } });
     if (existing) {
@@ -51,27 +64,67 @@ export class UsersService {
     if (!role) {
       throw new NotFoundException(`Role "${dto.role}" does not exist.`);
     }
+    if (dto.serviceProfile && role.role !== 'provider') {
+      throw new BadRequestException(
+        'serviceProfile is only allowed when registering a provider.',
+      );
+    }
     const password = await bcrypt.hash(dto.password, 10);
-    const user = await this.prisma.user.create({
-      data: {
-        name: dto.name,
-        phone: dto.phone,
-        password,
-        roleId: role.id,
-        provider:
-          role.role === 'provider'
-            ? {
-                create: {
-                  profilePic: dto.profilePic,
-                  // Every new provider starts the month with 40 coins.
-                  tokenWallet: { create: { balance: 40 } },
-                },
-              }
-            : undefined,
-      },
-      include: userInclude,
+    const serviceProfile = dto.serviceProfile;
+    if (!serviceProfile) {
+      const user = await this.prisma.user.create({
+        data: {
+          name: dto.name,
+          phone: dto.phone,
+          password,
+          roleId: role.id,
+          provider:
+            role.role === 'provider'
+              ? {
+                  create: {
+                    profilePic: dto.profilePic,
+                    // Every new provider starts the month with 40 coins.
+                    tokenWallet: { create: { balance: 40 } },
+                  },
+                }
+              : undefined,
+        },
+        include: userInclude,
+      });
+      return toUserEntity(user);
+    }
+    const created = await this.prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({
+        data: {
+          name: dto.name,
+          phone: dto.phone,
+          password,
+          roleId: role.id,
+          provider: {
+            create: {
+              profilePic: dto.profilePic,
+              // Every new provider starts the month with 40 coins.
+              tokenWallet: { create: { balance: 40 } },
+            },
+          },
+        },
+        include: userInclude,
+      });
+      if (!user.provider) {
+        throw new Error('Provider row was not created during registration.');
+      }
+      await this.providerServices.createProfileRows(
+        tx,
+        user.provider.id,
+        serviceProfile.assignments,
+      );
+      const full = await tx.user.findUnique({ where: { id: user.id }, include: userInclude });
+      if (!full) {
+        throw new NotFoundException(`User "${user.id}" was not found.`);
+      }
+      return full;
     });
-    return toUserEntity(user);
+    return toUserEntity(created);
   }
 
   // Phone + password login. Wrong phone or wrong password both give the

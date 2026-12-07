@@ -12,6 +12,7 @@ import { CitiesModule } from './modules/cities/cities.module.js';
 import { MessagesModule } from './modules/messages/messages.module.js';
 import { ReportsModule } from './modules/reports/reports.module.js';
 import { ReviewsModule } from './modules/reviews/reviews.module.js';
+import { ProviderServicesModule } from './modules/provider-services/provider-services.module.js';
 import { SettingsModule } from './modules/settings/settings.module.js';
 import { RealtimeModule } from './realtime/realtime.module.js';
 
@@ -39,6 +40,7 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     ReportsModule,
     ReviewsModule,
     SettingsModule,
+    ProviderServicesModule,
   ],
   controllers: [AppController],
   providers: [AppService],

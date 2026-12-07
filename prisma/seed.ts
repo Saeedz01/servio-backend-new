@@ -142,6 +142,55 @@ async function main(): Promise<void> {
     categories[category.slug] = row.id;
   }
 
+  // Service subcategories: the fixed list per main category,
+  // keyed by the composite unique (mainCategoryId, name), so
+  // re-running the seed changes nothing. Names are exactly as
+  // specified; no new main categories are invented here.
+  const SUBCATEGORIES: Record<string, string[]> = {
+    plumber: ['Tap Repair', 'Pipe Fitting', 'Leakage Fixing', 'Bathroom Fitting', 'Drain Cleaning'],
+    electrician: [
+      'Fan Installation & Repair',
+      'Wiring',
+      'Switch Board',
+      'UPS Installation & Repair',
+      'Lighting Work',
+    ],
+    'ac-technician': ['AC Service', 'Gas Refill', 'AC Installation', 'AC Repair'],
+    carpenter: ['Door Work', 'Almari / Wardrobe', 'Furniture Repair', 'Woodwork'],
+    painter: ['Wall Painting', 'Whitewash', 'Texture Work', 'Polish Work'],
+    'geyser-appliance-repair': [
+      'Geyser Repair',
+      'Washing Machine Repair',
+      'Fridge Repair',
+      'Other Appliance Repair',
+    ],
+    'mobile-repair': [
+      'Screen Replacement',
+      'Battery Replacement',
+      'Charging Port Repair',
+      'Software Issues',
+    ],
+    'computer-laptop-repair': [
+      'Laptop Repair',
+      'Computer Repair',
+      'Windows Installation',
+      'Parts Replacement',
+    ],
+    'cctv-installation': ['CCTV Camera Installation', 'DVR Setup', 'CCTV Maintenance'],
+    handyman: ['General Home Repair', 'Fitting & Fixing', 'Everyday Labour Work'],
+  };
+  let subcategoryCount = 0;
+  for (const [slug, names] of Object.entries(SUBCATEGORIES)) {
+    for (const name of names) {
+      await prisma.serviceSubcategory.upsert({
+        where: { mainCategoryId_name: { mainCategoryId: categories[slug], name } },
+        update: {},
+        create: { mainCategoryId: categories[slug], name },
+      });
+      subcategoryCount += 1;
+    }
+  }
+
   // Demo users. A provider row is created for the provider user.
   let providerId = '';
   for (const seedUser of USERS) {
@@ -223,17 +272,27 @@ async function main(): Promise<void> {
   }
 
   // Platform settings: one row, keyed "platform". update is
-  // empty on purpose — an admin-changed duration must survive a
+  // empty on purpose — an admin-changed value must survive a
   // re-seed, so re-running the seed never overwrites it. Only a
   // missing row is created, with the documented defaults
-  // (7-day suspensions, 30-day contact visibility).
+  // (7-day suspensions, 30-day contact visibility, at most 10
+  // subcategories for the primary category and 5 for each
+  // secondary category).
   await prisma.platformSettings.upsert({
     where: { key: 'platform' },
     update: {},
-    create: { key: 'platform', suspensionDurationDays: 7, contactVisibilityDays: 30 },
+    create: {
+      key: 'platform',
+      suspensionDurationDays: 7,
+      contactVisibilityDays: 30,
+      maxPrimarySubcategories: 10,
+      maxSecondarySubcategories: 5,
+    },
   });
 
-  console.log('Seed done: 3 roles, 7 areas, 7 cities, 10 categories, 3 users, 2 services, provider wallet, platform settings.');
+  console.log(
+    `Seed done: 3 roles, 7 areas, 7 cities, 10 categories, ${subcategoryCount} subcategories, 3 users, 2 services, provider wallet, platform settings.`,
+  );
 }
 
 await main()

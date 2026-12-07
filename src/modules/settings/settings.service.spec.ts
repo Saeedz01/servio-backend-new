@@ -25,6 +25,8 @@ function settingsRow(overrides: Record<string, unknown> = {}) {
     key: 'platform',
     suspensionDurationDays: 7,
     contactVisibilityDays: 30,
+    maxPrimarySubcategories: 10,
+    maxSecondarySubcategories: 5,
     updatedBy: ADMIN_ID,
     createdAt: new Date('2026-12-01T00:00:00.000Z'),
     updatedAt: new Date('2026-12-01T00:00:00.000Z'),
@@ -41,6 +43,8 @@ describe('SettingsService', () => {
     const stored = await service.getSettings();
     expect(stored.suspensionDurationDays).toBe(7);
     expect(stored.contactVisibilityDays).toBe(30);
+    expect(stored.maxPrimarySubcategories).toBe(10);
+    expect(stored.maxSecondarySubcategories).toBe(5);
     expect(stored.updatedBy).toBe(ADMIN_ID);
     expect(prisma.platformSettings.findUnique).toHaveBeenCalledWith({
       where: { key: 'platform' },
@@ -51,6 +55,8 @@ describe('SettingsService', () => {
     expect(defaults).toEqual({
       suspensionDurationDays: 7,
       contactVisibilityDays: 30,
+      maxPrimarySubcategories: 10,
+      maxSecondarySubcategories: 5,
       updatedAt: null,
       updatedBy: null,
     });
@@ -90,6 +96,8 @@ describe('SettingsService', () => {
     const defaults = await service.getForAdmin({ adminId: ADMIN_ID });
     expect(defaults.suspensionDurationDays).toBe(7);
     expect(defaults.contactVisibilityDays).toBe(30);
+    expect(defaults.maxPrimarySubcategories).toBe(10);
+    expect(defaults.maxSecondarySubcategories).toBe(5);
     expect(defaults.updatedAt).toBeNull();
     expect(defaults.updatedBy).toBeNull();
 
@@ -115,6 +123,8 @@ describe('SettingsService', () => {
 
     expect(updated.suspensionDurationDays).toBe(14);
     expect(updated.contactVisibilityDays).toBe(30);
+    expect(updated.maxPrimarySubcategories).toBe(10);
+    expect(updated.maxSecondarySubcategories).toBe(5);
     expect(prisma.platformSettings.upsert).toHaveBeenCalledWith({
       where: { key: 'platform' },
       update: { suspensionDurationDays: 14, updatedBy: ADMIN_ID },
@@ -122,6 +132,39 @@ describe('SettingsService', () => {
         key: 'platform',
         suspensionDurationDays: 14,
         contactVisibilityDays: 30,
+        maxPrimarySubcategories: 10,
+        maxSecondarySubcategories: 5,
+        updatedBy: ADMIN_ID,
+      },
+    });
+  });
+
+  it('updateSettings: updates only the limit keys present, leaving the durations untouched', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(adminRow());
+    prisma.platformSettings.upsert.mockImplementation(
+      async ({ update }: { update: Record<string, unknown> }) =>
+        settingsRow({ ...update, updatedAt: new Date() }),
+    );
+    const service = new SettingsService(prisma as unknown as PrismaService);
+
+    const updated = await service.updateSettings({
+      adminId: ADMIN_ID,
+      maxPrimarySubcategories: 12,
+    });
+
+    expect(updated.maxPrimarySubcategories).toBe(12);
+    expect(updated.maxSecondarySubcategories).toBe(5);
+    expect(updated.suspensionDurationDays).toBe(7);
+    expect(prisma.platformSettings.upsert).toHaveBeenCalledWith({
+      where: { key: 'platform' },
+      update: { maxPrimarySubcategories: 12, updatedBy: ADMIN_ID },
+      create: {
+        key: 'platform',
+        suspensionDurationDays: 7,
+        contactVisibilityDays: 30,
+        maxPrimarySubcategories: 12,
+        maxSecondarySubcategories: 5,
         updatedBy: ADMIN_ID,
       },
     });
@@ -184,6 +227,53 @@ describe('SettingsService', () => {
     expect(prisma.platformSettings.upsert).not.toHaveBeenCalled();
   });
 
+  it('updateSettings: rejects every invalid limit class, and accepts huge safe ints for limits', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(adminRow());
+    prisma.platformSettings.upsert.mockImplementation(
+      async ({ update }: { update: Record<string, unknown> }) => settingsRow(update),
+    );
+    const service = new SettingsService(prisma as unknown as PrismaService);
+    const invalid: unknown[] = [
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+      '10',
+      '',
+      null,
+      true,
+      {},
+    ];
+
+    for (const value of invalid) {
+      await expect(
+        service.updateSettings({
+          adminId: ADMIN_ID,
+          maxPrimarySubcategories: value as number,
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      await expect(
+        service.updateSettings({
+          adminId: ADMIN_ID,
+          maxSecondarySubcategories: value as number,
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    }
+    expect(prisma.platformSettings.upsert).not.toHaveBeenCalled();
+
+    // Each limit updates independently of the other.
+    const updated = await service.updateSettings({
+      adminId: ADMIN_ID,
+      maxPrimarySubcategories: 1,
+      maxSecondarySubcategories: Number.MAX_SAFE_INTEGER,
+    });
+    expect(updated.maxPrimarySubcategories).toBe(1);
+    expect(updated.maxSecondarySubcategories).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
   it('updateSettings: a non-admin cannot change settings, and nothing is written', async () => {
     const prisma = makePrismaMock();
     prisma.user.findUnique.mockResolvedValue({ id: 'user-1', role: { role: 'seeker' } });
@@ -216,6 +306,36 @@ describe('SettingsService', () => {
       }).success,
     ).toBe(false);
     expect(updateSettingsSchema.safeParse({ adminId: 'not-a-uuid' }).success).toBe(false);
+    // A body with only a limit key is valid: at least one of
+    // the FOUR keys is enough.
+    expect(
+      updateSettingsSchema.safeParse({ adminId: ADMIN_ID, maxPrimarySubcategories: 12 })
+        .success,
+    ).toBe(true);
+    expect(
+      updateSettingsSchema.safeParse({ adminId: ADMIN_ID, maxPrimarySubcategories: 0 })
+        .success,
+    ).toBe(false);
+    expect(
+      updateSettingsSchema.safeParse({ adminId: ADMIN_ID, maxSecondarySubcategories: 2.5 })
+        .success,
+    ).toBe(false);
+    expect(
+      updateSettingsSchema.safeParse({ adminId: ADMIN_ID, maxSecondarySubcategories: '5' })
+        .success,
+    ).toBe(false);
+    expect(
+      updateSettingsSchema.safeParse({
+        adminId: ADMIN_ID,
+        maxPrimarySubcategories: Number.MAX_SAFE_INTEGER + 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      updateSettingsSchema.safeParse({
+        adminId: ADMIN_ID,
+        maxSecondarySubcategories: Number.MAX_SAFE_INTEGER,
+      }).success,
+    ).toBe(true);
     // No strikeLimit key exists: it is stripped, not accepted.
     const parsed = updateSettingsSchema.safeParse({
       adminId: ADMIN_ID,

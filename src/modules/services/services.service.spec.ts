@@ -1,5 +1,6 @@
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { ServicesService } from './services.service.js';
+import { createServiceSchema } from './dto/create-service.dto.js';
 import type { PrismaService } from '../../prisma/prisma.service.js';
 
 // A fake PrismaService: every database method is a vi.fn() the test
@@ -9,6 +10,7 @@ function makePrismaMock() {
     provider: { findUnique: vi.fn() },
     serviceCategory: { findUnique: vi.fn(), findMany: vi.fn() },
     serviceArea: { findUnique: vi.fn(), findMany: vi.fn() },
+    providerService: { findUnique: vi.fn() },
     service: {
       count: vi.fn(),
       create: vi.fn(),
@@ -36,6 +38,7 @@ function serviceRow(overrides: Record<string, unknown> = {}) {
     availability: {},
     status: 'DRAFT',
     categoryId: 'category-1',
+    providerServiceId: null,
     specialty: [],
     serviceAreaId: 'area-1',
     experience: 0,
@@ -62,7 +65,18 @@ describe('ServicesService', () => {
     await expect(service.create(createDto)).rejects.toBeInstanceOf(NotFoundException);
   });
 
-  it('create: rejects a fourth service for a provider', async () => {
+  it('create: rejects a second service for a provider (one service row per provider)', async () => {
+    const prisma = makePrismaMock();
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
+    prisma.serviceCategory.findUnique.mockResolvedValue({ id: 'category-1' });
+    prisma.serviceArea.findUnique.mockResolvedValue({ id: 'area-1' });
+    prisma.service.count.mockResolvedValue(1);
+    const service = new ServicesService(prisma as unknown as PrismaService);
+
+    await expect(service.create(createDto)).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('create: rejects a new service for a legacy provider who already holds 3 rows', async () => {
     const prisma = makePrismaMock();
     prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
     prisma.serviceCategory.findUnique.mockResolvedValue({ id: 'category-1' });
@@ -89,6 +103,87 @@ describe('ServicesService', () => {
     expect(created.availability).toEqual({});
     expect(created.status).toBe('DRAFT');
     expect(created.priceAmount).toBe(0);
+    expect(created.providerServiceId).toBeNull();
+  });
+
+  it('create: derives the title from the category name when title is absent, empty or blank', async () => {
+    const prisma = makePrismaMock();
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
+    prisma.serviceCategory.findUnique.mockResolvedValue({ id: 'category-1', name: 'Electrician' });
+    prisma.serviceArea.findUnique.mockResolvedValue({ id: 'area-1' });
+    prisma.service.count.mockResolvedValue(0);
+    prisma.service.create.mockImplementation(
+      async ({ data }: { data: Record<string, unknown> }) => serviceRow({ ...data }),
+    );
+    const service = new ServicesService(prisma as unknown as PrismaService);
+    const { title: _title, ...withoutTitle } = createDto;
+
+    const derived = await service.create(withoutTitle);
+    expect(derived.title).toBe('Electrician');
+
+    const empty = await service.create({ ...withoutTitle, title: '' });
+    expect(empty.title).toBe('Electrician');
+
+    const blank = await service.create({ ...withoutTitle, title: '   ' });
+    expect(blank.title).toBe('Electrician');
+
+    const given = await service.create({ ...withoutTitle, title: '  Fan work  ' });
+    expect(given.title).toBe('Fan work');
+  });
+
+  it('create: accepts a matching providerServiceId link, and rejects unknown or mismatched links', async () => {
+    const prisma = makePrismaMock();
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
+    prisma.serviceCategory.findUnique.mockResolvedValue({ id: 'category-1' });
+    prisma.serviceArea.findUnique.mockResolvedValue({ id: 'area-1' });
+    prisma.service.count.mockResolvedValue(0);
+    prisma.service.create.mockImplementation(
+      async ({ data }: { data: Record<string, unknown> }) => serviceRow({ ...data }),
+    );
+    const service = new ServicesService(prisma as unknown as PrismaService);
+    const linkDto = {
+      ...createDto,
+      providerServiceId: '44444444-4444-4444-8444-444444444444',
+    };
+
+    prisma.providerService.findUnique.mockResolvedValue({
+      id: linkDto.providerServiceId,
+      providerId: createDto.providerId,
+      categoryId: createDto.categoryId,
+    });
+    const linked = await service.create(linkDto);
+    expect(linked.providerServiceId).toBe(linkDto.providerServiceId);
+
+    prisma.providerService.findUnique.mockResolvedValue(null);
+    await expect(service.create(linkDto)).rejects.toBeInstanceOf(NotFoundException);
+
+    prisma.providerService.findUnique.mockResolvedValue({
+      id: linkDto.providerServiceId,
+      providerId: 'other-provider',
+      categoryId: createDto.categoryId,
+    });
+    await expect(service.create(linkDto)).rejects.toBeInstanceOf(BadRequestException);
+
+    prisma.providerService.findUnique.mockResolvedValue({
+      id: linkDto.providerServiceId,
+      providerId: createDto.providerId,
+      categoryId: 'other-category',
+    });
+    await expect(service.create(linkDto)).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('create schema: title and providerServiceId are optional, and a bad providerServiceId is rejected', () => {
+    const { title: _title, ...withoutTitle } = createDto;
+    expect(createServiceSchema.safeParse(withoutTitle).success).toBe(true);
+    expect(
+      createServiceSchema.safeParse({ ...createDto, providerServiceId: 'not-a-uuid' }).success,
+    ).toBe(false);
+    expect(
+      createServiceSchema.safeParse({
+        ...createDto,
+        providerServiceId: '44444444-4444-4444-8444-444444444444',
+      }).success,
+    ).toBe(true);
   });
 
   it('findOne: rejects an unknown service', async () => {
@@ -147,6 +242,66 @@ describe('ServicesService', () => {
     const removed = await service.remove('service-1');
     expect(removed.id).toBe('service-1');
     expect(prisma.service.delete).toHaveBeenCalledWith({ where: { id: 'service-1' } });
+  });
+
+  it('update: changing the category while a profile link exists must keep link and category in agreement', async () => {
+    const prisma = makePrismaMock();
+    prisma.service.findUnique.mockResolvedValue(
+      serviceRow({ providerServiceId: 'link-1', categoryId: createDto.categoryId }),
+    );
+    prisma.serviceCategory.findUnique.mockResolvedValue({ id: 'new-category' });
+    prisma.providerService.findUnique.mockResolvedValue({
+      id: 'link-1',
+      providerId: 'provider-1',
+      categoryId: createDto.categoryId,
+    });
+    const service = new ServicesService(prisma as unknown as PrismaService);
+
+    await expect(
+      service.update('service-1', { categoryId: 'new-category' }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(prisma.service.update).not.toHaveBeenCalled();
+  });
+
+  it('update: a blank title is re-derived from the category, and a valid link change connects the row', async () => {
+    const prisma = makePrismaMock();
+    prisma.service.findUnique.mockResolvedValue(serviceRow());
+    prisma.serviceCategory.findUnique.mockResolvedValue({ id: 'category-1', name: 'Plumber' });
+    prisma.providerService.findUnique.mockResolvedValue({
+      id: 'link-1',
+      providerId: 'provider-1',
+      categoryId: 'category-1',
+    });
+    prisma.service.update.mockImplementation(
+      async ({ data }: { data: Record<string, unknown> }) => serviceRow({ ...data }),
+    );
+    const service = new ServicesService(prisma as unknown as PrismaService);
+
+    await service.update('service-1', { title: '   ' });
+
+    const updateArg = prisma.service.update.mock.calls[0][0] as {
+      data: Record<string, unknown>;
+    };
+    expect(updateArg.data.title).toBe('Plumber');
+    expect(updateArg.data).not.toHaveProperty('providerServiceId');
+
+    await service.update('service-1', { providerServiceId: 'link-1' });
+
+    const linkArg = prisma.service.update.mock.calls[1][0] as {
+      data: Record<string, unknown>;
+    };
+    expect(linkArg.data.providerService).toEqual({ connect: { id: 'link-1' } });
+  });
+
+  it('findAll: passes the providerServiceId filter to the database', async () => {
+    const prisma = makePrismaMock();
+    prisma.service.findMany.mockResolvedValue([serviceRow()]);
+    const service = new ServicesService(prisma as unknown as PrismaService);
+
+    await service.findAll({ providerServiceId: 'link-1' });
+
+    const where = prisma.service.findMany.mock.calls[0][0].where as Record<string, unknown>;
+    expect(where.providerServiceId).toBe('link-1');
   });
 
   it('findAll: passes the filters to the database', async () => {

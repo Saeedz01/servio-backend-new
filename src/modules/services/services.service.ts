@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   NotFoundException,
@@ -10,9 +11,13 @@ import type { UpdateServiceDto } from './dto/update-service.dto.js';
 import type { ListServicesQuery } from './dto/list-services.dto.js';
 import { toServiceEntity, type ServiceEntity } from './entities/service.entity.js';
 
-// A provider can offer at most 3 services, the same limit as the
-// frontend demo.
-const MAX_SERVICES_PER_PROVIDER = 3;
+// A provider has ONE service row: the service is the single
+// profile row for the provider's primary category (the 1–3
+// categories live on provider_services). This replaces the old
+// 3-service cap for new creates. Providers created before this
+// rule, who may hold 2–3 rows, keep them — they simply cannot
+// add another one, since they already have at least one row.
+const MAX_SERVICES_PER_PROVIDER = 1;
 
 @Injectable()
 export class ServicesService {
@@ -33,16 +38,23 @@ export class ServicesService {
     if (!area) {
       throw new NotFoundException(`Service area "${dto.serviceAreaId}" was not found.`);
     }
+    // When a profile link is given, the linked row must exist
+    // and must agree with this service: same provider, same
+    // category. A mismatched link is a 400; an unknown link
+    // id is a 404, like the other reference checks above.
+    if (dto.providerServiceId) {
+      await this.assertProviderServiceLink(dto.providerServiceId, dto.providerId, dto.categoryId);
+    }
     const existingCount = await this.prisma.service.count({
       where: { providerId: dto.providerId },
     });
     if (existingCount >= MAX_SERVICES_PER_PROVIDER) {
-      throw new ConflictException('A provider can have at most 3 services.');
+      throw new ConflictException('A provider can have only one service.');
     }
     const service = await this.prisma.service.create({
       data: {
         providerId: dto.providerId,
-        title: dto.title,
+        title: await this.resolveTitle(dto.title, dto.categoryId),
         description: dto.description ?? '',
         imageUrl: dto.imageUrl ?? '',
         address: dto.address ?? '',
@@ -54,6 +66,7 @@ export class ServicesService {
         availability: (dto.availability ?? {}) as Prisma.InputJsonValue,
         status: dto.status ?? 'DRAFT',
         categoryId: dto.categoryId,
+        providerServiceId: dto.providerServiceId ?? null,
         specialty: dto.specialty ?? [],
         serviceAreaId: dto.serviceAreaId,
         experience: dto.experience ?? 0,
@@ -74,6 +87,7 @@ export class ServicesService {
       where: {
         providerId: query.providerId,
         categoryId: query.categoryId,
+        providerServiceId: query.providerServiceId,
         serviceAreaId: query.serviceAreaId,
         status: query.status,
         provider: { is: { user: { is: { status: 'ACTIVE' } } } },
@@ -121,7 +135,7 @@ export class ServicesService {
   }
 
   async update(id: string, dto: UpdateServiceDto): Promise<ServiceEntity> {
-    await this.findExisting(id);
+    const existing = await this.findExisting(id);
     if (dto.categoryId) {
       const category = await this.prisma.serviceCategory.findUnique({
         where: { id: dto.categoryId },
@@ -136,13 +150,69 @@ export class ServicesService {
         throw new NotFoundException(`Service area "${dto.serviceAreaId}" was not found.`);
       }
     }
-    const { availability, ...rest } = dto;
+    // The final link and category must still agree: changing
+    // the category while a profile link exists, or changing
+    // the link to a row of another provider or category, is
+    // rejected rather than left inconsistent.
+    const finalLinkId = dto.providerServiceId ?? existing.providerServiceId;
+    const finalCategoryId = dto.categoryId ?? existing.categoryId;
+    if (finalLinkId) {
+      await this.assertProviderServiceLink(finalLinkId, existing.providerId, finalCategoryId);
+    }
+    const { availability, title, providerServiceId, ...rest } = dto;
     const data: Prisma.ServiceUpdateInput = { ...rest };
     if (availability !== undefined) {
       data.availability = availability as Prisma.InputJsonValue;
     }
+    if (title !== undefined) {
+      data.title = await this.resolveTitle(title, finalCategoryId);
+    }
+    if (providerServiceId !== undefined) {
+      // The update input takes the relation, not the scalar:
+      // connect the validated profile row.
+      data.providerService = { connect: { id: providerServiceId } };
+    }
     const service = await this.prisma.service.update({ where: { id }, data });
     return toServiceEntity(service);
+  }
+
+  // A profile link must name an existing provider_services row
+  // whose provider and category match the service's. Unknown
+  // id: 404. Mismatch: 400.
+  private async assertProviderServiceLink(
+    providerServiceId: string,
+    providerId: string,
+    categoryId: string,
+  ): Promise<void> {
+    const link = await this.prisma.providerService.findUnique({
+      where: { id: providerServiceId },
+    });
+    if (!link) {
+      throw new NotFoundException(`Provider service "${providerServiceId}" was not found.`);
+    }
+    if (link.providerId !== providerId || link.categoryId !== categoryId) {
+      throw new BadRequestException(
+        'providerServiceId must belong to the same provider and category as the service.',
+      );
+    }
+  }
+
+  // The service title: a non-empty title is used as given
+  // (trimmed); an absent or blank title is derived from the
+  // category's name, so a service created from the onboarding
+  // flow (which no longer asks for a title) is never nameless.
+  private async resolveTitle(title: string | undefined, categoryId: string): Promise<string> {
+    const trimmed = title?.trim();
+    if (trimmed) {
+      return trimmed;
+    }
+    const category = await this.prisma.serviceCategory.findUnique({
+      where: { id: categoryId },
+    });
+    if (!category) {
+      throw new NotFoundException(`Service category "${categoryId}" was not found.`);
+    }
+    return category.name;
   }
 
   async remove(id: string): Promise<ServiceEntity> {

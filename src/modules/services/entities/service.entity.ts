@@ -12,7 +12,9 @@ export interface ServiceProviderSummary {
 }
 
 // What the API returns for a service: the database row, with the
-// availability JSON kept as-is.
+// availability JSON kept as-is. providerServiceId is the
+// provider_services row the service is linked to, or null when
+// it has none (services created before profiles existed).
 export interface ServiceEntity {
   id: string;
   providerId: string;
@@ -28,6 +30,7 @@ export interface ServiceEntity {
   availability: unknown;
   status: ServiceStatus;
   categoryId: string;
+  providerServiceId: string | null;
   specialty: string[];
   serviceAreaId: string;
   experience: number;
@@ -63,6 +66,7 @@ export function toServiceEntity(service: ServiceWithOptionalProvider): ServiceEn
     availability: service.availability,
     status: service.status,
     categoryId: service.categoryId,
+    providerServiceId: service.providerServiceId ?? null,
     specialty: service.specialty,
     serviceAreaId: service.serviceAreaId,
     experience: service.experience,

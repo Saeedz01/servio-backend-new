@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   NotFoundException,
@@ -7,6 +8,8 @@ import {
 import * as bcrypt from 'bcryptjs';
 import { UsersService } from './users.service.js';
 import { updateUserSchema } from './dto/update-user.dto.js';
+import { createUserSchema } from './dto/create-user.dto.js';
+import { ProviderServicesService } from '../provider-services/provider-services.service.js';
 import type { PrismaService } from '../../prisma/prisma.service.js';
 
 // A fake PrismaService: every database method is a vi.fn() the test
@@ -84,8 +87,156 @@ describe('UsersService', () => {
     expect(created).not.toHaveProperty('password');
     expect(created.role).toBe('provider');
     expect(prisma.user.create).toHaveBeenCalledOnce();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
     const createArg = prisma.user.create.mock.calls[0][0] as { data: Record<string, unknown> };
     expect(createArg.data.provider).toBeDefined();
+  });
+
+  it('register: creates user, provider row, wallet and profile rows in one transaction when serviceProfile is present', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue(userRow());
+    prisma.role.findUnique.mockResolvedValue(roleRow);
+    prisma.user.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
+      userRow({ name: data.name, phone: data.phone, password: data.password }),
+    );
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const providerServices = {
+      createProfileRows: vi.fn().mockResolvedValue([]),
+    };
+    const service = new UsersService(
+      prisma as unknown as PrismaService,
+      undefined,
+      providerServices as unknown as ProviderServicesService,
+    );
+    const assignments = [
+      {
+        categoryId: '22222222-2222-4222-8222-222222222222',
+        subcategoryIds: ['77777777-7777-4777-8777-777777777777'],
+        isPrimary: true,
+      },
+    ];
+
+    const created = await service.register({
+      name: 'Rafiq Ahmed',
+      phone: '0300-2222222',
+      password: 'secret1',
+      role: 'provider',
+      serviceProfile: { assignments },
+    });
+
+    expect(created).not.toHaveProperty('password');
+    expect(created.providerId).toBe('provider-1');
+    expect(prisma.$transaction).toHaveBeenCalledOnce();
+    expect(providerServices.createProfileRows).toHaveBeenCalledOnce();
+    const profileArg = providerServices.createProfileRows.mock.calls[0] as unknown[];
+    expect(profileArg[1]).toBe('provider-1');
+    expect(profileArg[2]).toEqual(assignments);
+  });
+
+  it('register: a failing profile write rejects the whole registration (nothing persists)', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(null);
+    prisma.role.findUnique.mockResolvedValue(roleRow);
+    prisma.user.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
+      userRow({ name: data.name, phone: data.phone, password: data.password }),
+    );
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const providerServices = {
+      createProfileRows: vi
+        .fn()
+        .mockRejectedValue(new BadRequestException('Bad profile.')),
+    };
+    const service = new UsersService(
+      prisma as unknown as PrismaService,
+      undefined,
+      providerServices as unknown as ProviderServicesService,
+    );
+
+    await expect(
+      service.register({
+        name: 'Rafiq Ahmed',
+        phone: '0300-2222222',
+        password: 'secret1',
+        role: 'provider',
+        serviceProfile: {
+          assignments: [
+            {
+              categoryId: '22222222-2222-4222-8222-222222222222',
+              subcategoryIds: ['77777777-7777-4777-8777-777777777777'],
+              isPrimary: true,
+            },
+          ],
+        },
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    // The write ran inside the transaction, so the real
+    // transaction rolls the user create back with it; the mock
+    // only proves the failure propagates out of register.
+    expect(prisma.$transaction).toHaveBeenCalledOnce();
+  });
+
+  it('register: rejects a serviceProfile for a non-provider, before any transaction', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(null);
+    prisma.role.findUnique.mockResolvedValue({
+      id: 'role-seeker',
+      role: 'seeker',
+      status: 'ACTIVE',
+    });
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    await expect(
+      service.register({
+        name: 'Ayesha',
+        phone: '0300-1111111',
+        password: 'secret1',
+        role: 'seeker',
+        serviceProfile: {
+          assignments: [
+            {
+              categoryId: '22222222-2222-4222-8222-222222222222',
+              subcategoryIds: ['77777777-7777-4777-8777-777777777777'],
+              isPrimary: true,
+            },
+          ],
+        },
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(prisma.user.create).not.toHaveBeenCalled();
+  });
+
+  it('register schema: serviceProfile follows the PUT profile rules and is provider-only', () => {
+    const base = {
+      name: 'Rafiq Ahmed',
+      phone: '0300-2222222',
+      password: 'secret1',
+      role: 'provider' as const,
+    };
+    const good = {
+      categoryId: '22222222-2222-4222-8222-222222222222',
+      subcategoryIds: ['77777777-7777-4777-8777-777777777777'],
+      isPrimary: true,
+    };
+    expect(
+      createUserSchema.safeParse({ ...base, serviceProfile: { assignments: [good] } }).success,
+    ).toBe(true);
+    expect(
+      createUserSchema.safeParse({
+        ...base,
+        role: 'seeker',
+        serviceProfile: { assignments: [good] },
+      }).success,
+    ).toBe(false);
+    expect(
+      createUserSchema.safeParse({
+        ...base,
+        serviceProfile: { assignments: [{ ...good, isPrimary: false }] },
+      }).success,
+    ).toBe(false);
+    expect(createUserSchema.safeParse(base).success).toBe(true);
   });
 
   it('login: rejects a wrong password', async () => {

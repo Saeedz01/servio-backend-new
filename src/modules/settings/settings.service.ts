@@ -15,10 +15,14 @@ import {
 export const PLATFORM_SETTINGS_KEY = 'platform';
 export const DEFAULT_SUSPENSION_DURATION_DAYS = 7;
 export const DEFAULT_CONTACT_VISIBILITY_DAYS = 30;
+export const DEFAULT_MAX_PRIMARY_SUBCATEGORIES = 10;
+export const DEFAULT_MAX_SECONDARY_SUBCATEGORIES = 5;
 
 export interface PlatformSettingsValues {
   suspensionDurationDays: number;
   contactVisibilityDays: number;
+  maxPrimarySubcategories: number;
+  maxSecondarySubcategories: number;
   updatedAt: Date | null;
   updatedBy: string | null;
 }
@@ -26,6 +30,8 @@ export interface PlatformSettingsValues {
 const DEFAULTS = {
   suspensionDurationDays: DEFAULT_SUSPENSION_DURATION_DAYS,
   contactVisibilityDays: DEFAULT_CONTACT_VISIBILITY_DAYS,
+  maxPrimarySubcategories: DEFAULT_MAX_PRIMARY_SUBCATEGORIES,
+  maxSecondarySubcategories: DEFAULT_MAX_SECONDARY_SUBCATEGORIES,
 };
 
 @Injectable()
@@ -54,19 +60,26 @@ export class SettingsService {
 
   // Admin update, for PATCH /platform-settings. Only the keys
   // present in the body are updated; absent keys are untouched,
-  // and a body with neither settings key is a 400. When no row
-  // exists yet, the row is created with the supplied values and
-  // the defaults for any key not supplied. The durations are
-  // validated here as well as in the Zod schema, so direct
+  // and a body with none of the four settings keys is a 400.
+  // When no row exists yet, the row is created with the supplied
+  // values and the defaults for any key not supplied. The values
+  // are validated here as well as in the Zod schema, so direct
   // service callers (and tests) get the same rejection.
   async updateSettings(dto: UpdateSettingsDto): Promise<PlatformSettingsEntity> {
-    if (dto.suspensionDurationDays === undefined && dto.contactVisibilityDays === undefined) {
+    if (
+      dto.suspensionDurationDays === undefined &&
+      dto.contactVisibilityDays === undefined &&
+      dto.maxPrimarySubcategories === undefined &&
+      dto.maxSecondarySubcategories === undefined
+    ) {
       throw new BadRequestException(
-        'At least one of suspensionDurationDays and contactVisibilityDays is required.',
+        'At least one of suspensionDurationDays, contactVisibilityDays, maxPrimarySubcategories and maxSecondarySubcategories is required.',
       );
     }
     this.assertValidDuration(dto.suspensionDurationDays, 'suspensionDurationDays');
     this.assertValidDuration(dto.contactVisibilityDays, 'contactVisibilityDays');
+    this.assertValidLimit(dto.maxPrimarySubcategories, 'maxPrimarySubcategories');
+    this.assertValidLimit(dto.maxSecondarySubcategories, 'maxSecondarySubcategories');
     await this.requireAdmin(dto.adminId);
     const data: Record<string, number | string> = { updatedBy: dto.adminId };
     if (dto.suspensionDurationDays !== undefined) {
@@ -75,6 +88,12 @@ export class SettingsService {
     if (dto.contactVisibilityDays !== undefined) {
       data.contactVisibilityDays = dto.contactVisibilityDays;
     }
+    if (dto.maxPrimarySubcategories !== undefined) {
+      data.maxPrimarySubcategories = dto.maxPrimarySubcategories;
+    }
+    if (dto.maxSecondarySubcategories !== undefined) {
+      data.maxSecondarySubcategories = dto.maxSecondarySubcategories;
+    }
     const row = await this.prisma.platformSettings.upsert({
       where: { key: PLATFORM_SETTINGS_KEY },
       update: data,
@@ -82,6 +101,10 @@ export class SettingsService {
         key: PLATFORM_SETTINGS_KEY,
         suspensionDurationDays: dto.suspensionDurationDays ?? DEFAULT_SUSPENSION_DURATION_DAYS,
         contactVisibilityDays: dto.contactVisibilityDays ?? DEFAULT_CONTACT_VISIBILITY_DAYS,
+        maxPrimarySubcategories:
+          dto.maxPrimarySubcategories ?? DEFAULT_MAX_PRIMARY_SUBCATEGORIES,
+        maxSecondarySubcategories:
+          dto.maxSecondarySubcategories ?? DEFAULT_MAX_SECONDARY_SUBCATEGORIES,
         updatedBy: dto.adminId,
       },
     });
@@ -98,6 +121,18 @@ export class SettingsService {
     }
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
       throw new BadRequestException(`${field} must be a positive whole number of days.`);
+    }
+  }
+
+  // A subcategory limit follows the same rule as a duration —
+  // a positive safe integer, no upper cap — with a message that
+  // does not mention days. `undefined` means "not supplied".
+  private assertValidLimit(value: unknown, field: string): void {
+    if (value === undefined) {
+      return;
+    }
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+      throw new BadRequestException(`${field} must be a positive whole number.`);
     }
   }
 

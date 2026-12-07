@@ -5,6 +5,7 @@ import { z } from 'zod';
 export const listServicesSchema = z.object({
   providerId: z.string().uuid().optional(),
   categoryId: z.string().uuid().optional(),
+  providerServiceId: z.string().uuid().optional(),
   serviceAreaId: z.string().uuid().optional(),
   status: z.enum(['DRAFT', 'ACTIVE', 'INACTIVE']).optional(),
 });
