@@ -170,6 +170,9 @@ export class ProviderServicesService {
                 data: {
                   subcategoryIds: assignment.subcategoryIds,
                   isPrimary: assignment.isPrimary,
+                  ...(assignment.experience !== undefined
+                    ? { experience: assignment.experience }
+                    : {}),
                 },
               })
             : await tx.providerService.create({
@@ -178,6 +181,7 @@ export class ProviderServicesService {
                   categoryId: assignment.categoryId,
                   subcategoryIds: assignment.subcategoryIds,
                   isPrimary: assignment.isPrimary,
+                  experience: assignment.experience ?? 0,
                 },
               });
           if (row.isPrimary) {
@@ -197,6 +201,9 @@ export class ProviderServicesService {
             where: { providerServiceId: oldPrimary.id },
             data: { providerServiceId: newPrimary.id, categoryId: newPrimary.categoryId },
           });
+        }
+        if (newPrimary) {
+          await this.syncPrimaryBookableService(tx, newPrimary);
         }
       });
     } catch (error) {
@@ -263,15 +270,20 @@ export class ProviderServicesService {
             data: { isPrimary: false },
           });
         }
-        return tx.providerService.update({
+        const updatedRow = await tx.providerService.update({
           where: { id },
           data: {
             ...(dto.subcategoryIds !== undefined
               ? { subcategoryIds: dto.subcategoryIds }
               : {}),
             ...(dto.isPrimary !== undefined ? { isPrimary: dto.isPrimary } : {}),
+            ...(dto.experience !== undefined ? { experience: dto.experience } : {}),
           },
         });
+        if (updatedRow.isPrimary) {
+          await this.syncPrimaryBookableService(tx, updatedRow);
+        }
+        return updatedRow;
       });
     } catch (error) {
       if (isUniqueConstraintError(error)) {
@@ -329,9 +341,14 @@ export class ProviderServicesService {
               categoryId: assignment.categoryId,
               subcategoryIds: assignment.subcategoryIds,
               isPrimary: assignment.isPrimary,
+              experience: assignment.experience ?? 0,
             },
           }),
         );
+      }
+      const primary = rows.find((row) => row.isPrimary);
+      if (primary) {
+        await this.syncPrimaryBookableService(tx, primary);
       }
       return rows;
     } catch (error) {
@@ -341,6 +358,19 @@ export class ProviderServicesService {
         );
       }
       throw error;
+    }
+  }
+
+  /** Public helper so UsersService can re-sync after provider listing edits. */
+  async syncBookableFromProvider(
+    tx: Prisma.TransactionClient,
+    providerId: string,
+  ): Promise<void> {
+    const primary = await tx.providerService.findFirst({
+      where: { providerId, isPrimary: true },
+    });
+    if (primary) {
+      await this.syncPrimaryBookableService(tx, primary);
     }
   }
 
@@ -434,6 +464,60 @@ export class ProviderServicesService {
             : `Each secondary category can have at most ${limit} subcategories.`,
         );
       }
+    }
+  }
+
+  // Keep the ONE bookable `services` row in sync with the provider
+  // profile listing + primary category assignment.
+  private async syncPrimaryBookableService(
+    tx: Prisma.TransactionClient,
+    primary: ProviderService,
+  ): Promise<void> {
+    const provider = await tx.provider.findUnique({ where: { id: primary.providerId } });
+    if (!provider?.serviceAreaId) return;
+    const category = await tx.serviceCategory.findUnique({ where: { id: primary.categoryId } });
+    const title = category?.name ?? '';
+    const availability =
+      provider.availability && typeof provider.availability === 'object'
+        ? (provider.availability as Prisma.InputJsonValue)
+        : ({} as Prisma.InputJsonValue);
+    const existing =
+      (await tx.service.findFirst({
+        where: { providerServiceId: primary.id },
+      })) ??
+      (await tx.service.findFirst({
+        where: { providerId: primary.providerId },
+        orderBy: { createdAt: 'asc' },
+      }));
+    const data = {
+      title,
+      description: provider.about,
+      imageUrl: provider.photos[0] || '',
+      address: provider.address,
+      lat: provider.lat,
+      lng: provider.lng,
+      radiusKm: 10,
+      // Bookable row keeps a single amount — use the range floor.
+      priceAmount: provider.priceMin,
+      priceUnit: provider.priceUnit,
+      availability,
+      status: 'ACTIVE' as const,
+      categoryId: primary.categoryId,
+      specialty: [] as string[],
+      serviceAreaId: provider.serviceAreaId,
+      experience: primary.experience,
+      visitCharges: provider.visitCharges,
+      providerServiceId: primary.id,
+    };
+    if (existing) {
+      await tx.service.update({ where: { id: existing.id }, data });
+    } else {
+      await tx.service.create({
+        data: {
+          providerId: primary.providerId,
+          ...data,
+        },
+      });
     }
   }
 

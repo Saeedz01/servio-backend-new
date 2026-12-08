@@ -8,7 +8,6 @@ import { ServicesModule } from './modules/services/services.module.js';
 import { JobsModule } from './modules/jobs/jobs.module.js';
 import { WalletsModule } from './modules/wallets/wallets.module.js';
 import { BookingsModule } from './modules/bookings/bookings.module.js';
-import { CitiesModule } from './modules/cities/cities.module.js';
 import { MessagesModule } from './modules/messages/messages.module.js';
 import { ReportsModule } from './modules/reports/reports.module.js';
 import { ReviewsModule } from './modules/reviews/reviews.module.js';
@@ -35,7 +34,6 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     JobsModule,
     WalletsModule,
     BookingsModule,
-    CitiesModule,
     MessagesModule,
     ReportsModule,
     ReviewsModule,

@@ -15,9 +15,10 @@ import type { PrismaService } from '../../prisma/prisma.service.js';
 // callback against this same fake, like the other modules' specs.
 function makePrismaMock() {
   return {
-    provider: { findUnique: vi.fn() },
-    serviceCategory: { findMany: vi.fn() },
+    provider: { findUnique: vi.fn(), update: vi.fn() },
+    serviceCategory: { findMany: vi.fn(), findUnique: vi.fn() },
     serviceSubcategory: { findMany: vi.fn(), findUnique: vi.fn() },
+    serviceArea: { findMany: vi.fn(), findUnique: vi.fn() },
     providerService: {
       findMany: vi.fn(),
       findUnique: vi.fn(),
@@ -27,7 +28,14 @@ function makePrismaMock() {
       deleteMany: vi.fn(),
       delete: vi.fn(),
     },
-    service: { findMany: vi.fn(), count: vi.fn(), updateMany: vi.fn() },
+    service: {
+      findMany: vi.fn(),
+      findFirst: vi.fn(),
+      create: vi.fn(),
+      update: vi.fn(),
+      count: vi.fn(),
+      updateMany: vi.fn(),
+    },
     $transaction: vi.fn(),
   };
 }
@@ -61,6 +69,22 @@ const SUB_TAP = '99999999-9999-4999-8999-999999999999';
 const SUB_DOOR = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const SUB_UNKNOWN = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const SUB_FIXING = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const AREA_DEP = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+
+const primaryListing = {
+  description: 'Fan, wiring, UPS.',
+  serviceAreaId: AREA_DEP,
+  experience: 5,
+  priceAmount: 1500,
+  visitCharges: 200,
+  address: 'Depalpur',
+  lat: 30.66,
+  lng: 73.65,
+  priceUnit: 'PER_VISIT' as const,
+  availability: { days: ['Mon'], hours: '9-5' },
+  photos: [] as string[],
+  imageUrl: '',
+};
 
 function categoryRows() {
   return [
@@ -99,7 +123,28 @@ function profileRow(overrides: Record<string, unknown> = {}) {
 // against the same fake.
 function wireReferences(prisma: ReturnType<typeof makePrismaMock>) {
   prisma.serviceCategory.findMany.mockResolvedValue(categoryRows());
+  prisma.serviceCategory.findUnique.mockResolvedValue({ id: CAT_ELEC, name: 'Electrician' });
   prisma.serviceSubcategory.findMany.mockResolvedValue(subcategoryRows());
+  prisma.serviceArea.findMany.mockResolvedValue([{ id: AREA_DEP, name: 'Depalpur' }]);
+  prisma.provider = {
+    ...(prisma as { provider?: Record<string, unknown> }).provider,
+    findUnique: vi.fn().mockResolvedValue({
+      id: PROVIDER_ID,
+      about: 'About',
+      photos: [],
+      address: 'Depalpur',
+      lat: 30.66,
+      lng: 73.65,
+      serviceAreaId: AREA_DEP,
+      visitCharges: 200,
+      priceMin: 1000,
+      priceMax: 3000,
+      priceUnit: 'PER_VISIT',
+      availability: { days: ['Mon'], hours: '9-5' },
+    }),
+  } as never;
+  prisma.service.findFirst.mockResolvedValue(null);
+  prisma.service.create.mockResolvedValue({ id: 'svc-1' });
   prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
   return prisma;
 }
@@ -622,24 +667,29 @@ describe('ProviderServicesService', () => {
 
   it('createProfileRows: creates rows through the caller transaction, mapping unique violations to 409', async () => {
     const prisma = wireReferences(makePrismaMock());
-    prisma.providerService.create.mockResolvedValue(profileRow());
+    prisma.providerService.create.mockResolvedValue(profileRow({ isPrimary: true, experience: 5 }));
     const service = new ProviderServicesService(
       prisma as unknown as PrismaService,
       makeSettingsMock() as unknown as SettingsService,
     );
 
+    const signupAssignment = {
+      categoryId: CAT_ELEC,
+      subcategoryIds: [SUB_FAN],
+      isPrimary: true as const,
+      experience: 5,
+    };
     const rows = await service.createProfileRows(
       prisma as unknown as never,
       PROVIDER_ID,
-      [{ categoryId: CAT_ELEC, subcategoryIds: [SUB_FAN], isPrimary: true }],
+      [signupAssignment],
     );
     expect(rows).toHaveLength(1);
+    expect(prisma.service.create).toHaveBeenCalled();
 
     prisma.providerService.create.mockRejectedValue({ code: 'P2002' });
     await expect(
-      service.createProfileRows(prisma as unknown as never, PROVIDER_ID, [
-        { categoryId: CAT_ELEC, subcategoryIds: [SUB_FAN], isPrimary: true },
-      ]),
+      service.createProfileRows(prisma as unknown as never, PROVIDER_ID, [signupAssignment]),
     ).rejects.toBeInstanceOf(ConflictException);
   });
 

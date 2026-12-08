@@ -1,4 +1,23 @@
-import type { Provider, Role, User, UserStatus } from '@prisma/client';
+import type { PriceUnit, Provider, Prisma, Role, User, UserStatus } from '@prisma/client';
+
+export interface ProviderAvailability {
+  days?: string[];
+  hours?: string;
+}
+
+export interface ProviderListingEntity {
+  about: string;
+  photos: string[];
+  address: string;
+  lat: number;
+  lng: number;
+  serviceAreaId: string | null;
+  visitCharges: number;
+  priceMin: number;
+  priceMax: number;
+  priceUnit: PriceUnit;
+  availability: ProviderAvailability;
+}
 
 // What the API returns for a user. The password hash is NEVER included.
 // lastStrikeResetAt stays internal and is never exposed here.
@@ -9,22 +28,11 @@ export interface UserEntity {
   role: string;
   status: UserStatus;
   profilePic: string | null;
-  // Id of the provider row for provider users, so the frontend can
-  // create and manage that provider's services. Null otherwise.
   providerId: string | null;
-  // Strike suspension window (see SuspensionService). Null when
-  // the user is not currently suspended by approved reports.
+  /** Present for providers — profile listing fields on `providers`. */
+  providerListing: ProviderListingEntity | null;
   suspendedUntil: Date | null;
-  // True only for a seeker whose suspendedUntil is still in the
-  // future. Providers and admins are always false, even if a
-  // suspendedUntil value were somehow present on their row.
   isSuspended: boolean;
-  // Current strike count (APPROVED reports after the last reset).
-  // Computed by the service with SuspensionService.countStrikes
-  // for login / findOne / findAll only — an N+1 read that is
-  // accepted for those three paths, so list responses stay
-  // accurate without a denormalised counter. Callers that do not
-  // compute it pass nothing and get 0.
   approvedStrikes: number;
   createdAt: Date;
   updatedAt: Date;
@@ -32,9 +40,30 @@ export interface UserEntity {
 
 type UserRow = User & { role: Role; provider: Provider | null };
 
-// Converts a database row (with its role and provider loaded) into the
-// shape the API returns. approvedStrikes is passed in by callers
-// that computed it (see the interface comment); it defaults to 0.
+function asAvailability(value: Prisma.JsonValue): ProviderAvailability {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const obj = value as Record<string, unknown>;
+  const days = Array.isArray(obj.days) ? obj.days.filter((d): d is string => typeof d === 'string') : undefined;
+  const hours = typeof obj.hours === 'string' ? obj.hours : undefined;
+  return { ...(days ? { days } : {}), ...(hours ? { hours } : {}) };
+}
+
+function toProviderListing(provider: Provider): ProviderListingEntity {
+  return {
+    about: provider.about ?? '',
+    photos: [...(provider.photos ?? [])],
+    address: provider.address ?? '',
+    lat: provider.lat ?? 0,
+    lng: provider.lng ?? 0,
+    serviceAreaId: provider.serviceAreaId ?? null,
+    visitCharges: provider.visitCharges ?? 0,
+    priceMin: provider.priceMin ?? 0,
+    priceMax: provider.priceMax ?? 0,
+    priceUnit: provider.priceUnit ?? 'PER_VISIT',
+    availability: asAvailability(provider.availability as Prisma.JsonValue),
+  };
+}
+
 export function toUserEntity(user: UserRow, approvedStrikes = 0): UserEntity {
   const suspendedUntil = user.suspendedUntil ?? null;
   return {
@@ -45,6 +74,7 @@ export function toUserEntity(user: UserRow, approvedStrikes = 0): UserEntity {
     status: user.status,
     profilePic: user.provider?.profilePic ?? null,
     providerId: user.provider?.id ?? null,
+    providerListing: user.provider ? toProviderListing(user.provider) : null,
     suspendedUntil,
     isSuspended:
       user.role.role === 'seeker' && suspendedUntil !== null && suspendedUntil.getTime() > Date.now(),

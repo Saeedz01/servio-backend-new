@@ -1,12 +1,6 @@
 import { z } from 'zod';
 
-// The body for PATCH /provider-services/:id: change the
-// subcategories, promote the row to primary (which demotes the
-// others), or both. At least one of the two keys must be
-// present. Demoting the current primary with isPrimary: false
-// is rejected by the service: a provider must always have
-// exactly one primary category, and a demotion belongs to a
-// promotion of another row (PUT, or PATCH on that row).
+// PATCH /provider-services/:id — category assignment fields only.
 export const updateProviderServiceSchema = z
   .object({
     subcategoryIds: z
@@ -18,10 +12,14 @@ export const updateProviderServiceSchema = z
       )
       .optional(),
     isPrimary: z.boolean().optional(),
+    experience: z.coerce.number().min(0).max(60).optional(),
   })
   .refine(
-    (data) => data.subcategoryIds !== undefined || data.isPrimary !== undefined,
-    'At least one of subcategoryIds and isPrimary is required.',
+    (data) =>
+      data.subcategoryIds !== undefined ||
+      data.isPrimary !== undefined ||
+      data.experience !== undefined,
+    'At least one of subcategoryIds, isPrimary and experience is required.',
   );
 
 export type UpdateProviderServiceDto = z.infer<typeof updateProviderServiceSchema>;

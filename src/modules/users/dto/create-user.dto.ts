@@ -1,18 +1,16 @@
 import { z } from 'zod';
-import { serviceProfileAssignmentsSchema } from '../../provider-services/dto/service-profile-assignment.dto.js';
+import {
+  providerListingRequiredSchema,
+  serviceProfileAssignmentsSchema,
+} from '../../provider-services/dto/service-profile-assignment.dto.js';
 
 // What a client must send to register a user. The role is given by its
 // name ("admin", "provider" or "seeker") and defaults to "seeker".
 // profilePic is only used when the role is "provider": it is stored on
 // the provider row that is created together with the user.
-// serviceProfile is optional and only allowed for providers: when
-// present, the provider's category assignments are created in the
-// SAME transaction as the user, provider row and wallet, so a
-// failed profile write leaves nothing behind. The assignments
-// follow exactly the PUT service-profile validation (1–3
-// categories, exactly one primary, existing categories and
-// subcategories, admin limits). Without it, registration behaves
-// exactly as before.
+// serviceProfile (category assignments) and providerListing (about,
+// address, price range, …) are optional and only allowed for
+// providers; when present they are created in the SAME transaction.
 export const createUserSchema = z
   .object({
     name: z.string().trim().min(1, 'Name is required.'),
@@ -23,10 +21,19 @@ export const createUserSchema = z
     serviceProfile: z
       .object({ assignments: serviceProfileAssignmentsSchema })
       .optional(),
+    providerListing: providerListingRequiredSchema.optional(),
   })
   .refine(
     (data) => !data.serviceProfile || data.role === 'provider',
     'serviceProfile is only allowed when registering a provider.',
+  )
+  .refine(
+    (data) => !data.providerListing || data.role === 'provider',
+    'providerListing is only allowed when registering a provider.',
+  )
+  .refine(
+    (data) => !data.serviceProfile || !!data.providerListing,
+    'providerListing is required when serviceProfile is provided.',
   );
 
 export type CreateUserDto = z.infer<typeof createUserSchema>;

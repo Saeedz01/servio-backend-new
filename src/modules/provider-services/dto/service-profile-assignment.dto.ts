@@ -1,13 +1,6 @@
 import { z } from 'zod';
 
-// One category assignment inside a service profile: a main
-// category, the subcategories offered under it, and whether it
-// is the provider's primary category. Shared by the PUT
-// service-profile body and the POST /users serviceProfile
-// payload, so both validate identically. The service layer
-// re-checks every rule here (existence, cross-category fit,
-// limits) for direct callers; these schema rules are the
-// HTTP-layer shape checks only.
+// Category assignment only — listing fields live on `providers`.
 export const serviceProfileAssignmentSchema = z.object({
   categoryId: z.string().uuid('categoryId must be a UUID.'),
   subcategoryIds: z
@@ -18,14 +11,11 @@ export const serviceProfileAssignmentSchema = z.object({
       'subcategoryIds must not contain duplicates.',
     ),
   isPrimary: z.boolean(),
+  experience: z.coerce.number().min(0).max(60).optional(),
 });
 
 export type ServiceProfileAssignmentDto = z.infer<typeof serviceProfileAssignmentSchema>;
 
-// A whole profile: 1–3 assignments, no category twice, exactly
-// one primary. The limits on how many subcategories each row
-// may hold are NOT checked here — they come from the current
-// platform settings, which the service reads per write.
 export const serviceProfileAssignmentsSchema = z
   .array(serviceProfileAssignmentSchema)
   .min(1, 'At least one category assignment is required.')
@@ -38,3 +28,56 @@ export const serviceProfileAssignmentsSchema = z
     (assignments) => assignments.filter((a) => a.isPrimary).length === 1,
     'Exactly one category assignment must be primary.',
   );
+
+/** Provider profile listing (about, map address, price range, …). */
+export const providerListingSchema = z
+  .object({
+    about: z.string().max(2000).optional(),
+    photos: z.array(z.string().max(5_000_000)).max(4).optional(),
+    address: z.string().max(500).optional(),
+    lat: z.coerce.number().optional(),
+    lng: z.coerce.number().optional(),
+    serviceAreaId: z.string().uuid('serviceAreaId must be a UUID.').optional().nullable(),
+    visitCharges: z.coerce.number().min(0).optional(),
+    priceMin: z.coerce.number().min(0).optional(),
+    priceMax: z.coerce.number().min(0).optional(),
+    priceUnit: z.enum(['PER_VISIT', 'PER_HOUR', 'FIXED']).optional(),
+    availability: z
+      .object({
+        days: z.array(z.string()).optional(),
+        hours: z.string().optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.priceMin !== undefined && data.priceMax !== undefined && data.priceMax < data.priceMin) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'priceMax must be greater than or equal to priceMin.',
+        path: ['priceMax'],
+      });
+    }
+  });
+
+export type ProviderListingDto = z.infer<typeof providerListingSchema>;
+
+/** Signup requires a usable listing on the provider row. */
+export const providerListingRequiredSchema = providerListingSchema.superRefine((data, ctx) => {
+  if (!data.about?.trim()) {
+    ctx.addIssue({ code: 'custom', message: 'about is required.', path: ['about'] });
+  }
+  if (!data.serviceAreaId) {
+    ctx.addIssue({ code: 'custom', message: 'serviceAreaId is required.', path: ['serviceAreaId'] });
+  }
+  if (!data.address?.trim()) {
+    ctx.addIssue({ code: 'custom', message: 'address is required.', path: ['address'] });
+  }
+  if (data.priceMin === undefined || data.priceMax === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'priceMin and priceMax are required.',
+      path: ['priceMin'],
+    });
+  }
+});

@@ -69,8 +69,14 @@ export class UsersService {
         'serviceProfile is only allowed when registering a provider.',
       );
     }
+    if (dto.providerListing && role.role !== 'provider') {
+      throw new BadRequestException(
+        'providerListing is only allowed when registering a provider.',
+      );
+    }
     const password = await bcrypt.hash(dto.password, 10);
     const serviceProfile = dto.serviceProfile;
+    const listing = dto.providerListing;
     if (!serviceProfile) {
       const user = await this.prisma.user.create({
         data: {
@@ -83,6 +89,21 @@ export class UsersService {
               ? {
                   create: {
                     profilePic: dto.profilePic,
+                    ...(listing
+                      ? {
+                          about: listing.about?.trim() ?? '',
+                          photos: listing.photos ?? [],
+                          address: listing.address?.trim() ?? '',
+                          lat: listing.lat ?? 0,
+                          lng: listing.lng ?? 0,
+                          serviceAreaId: listing.serviceAreaId ?? null,
+                          visitCharges: listing.visitCharges ?? 0,
+                          priceMin: listing.priceMin ?? 0,
+                          priceMax: listing.priceMax ?? 0,
+                          priceUnit: listing.priceUnit ?? 'PER_VISIT',
+                          availability: (listing.availability ?? {}) as object,
+                        }
+                      : {}),
                     // Every new provider starts the month with 40 coins.
                     tokenWallet: { create: { balance: 40 } },
                   },
@@ -92,6 +113,19 @@ export class UsersService {
         include: userInclude,
       });
       return toUserEntity(user);
+    }
+    if (!listing) {
+      throw new BadRequestException(
+        'providerListing is required when serviceProfile is provided.',
+      );
+    }
+    if (listing.serviceAreaId) {
+      const area = await this.prisma.serviceArea.findUnique({
+        where: { id: listing.serviceAreaId },
+      });
+      if (!area) {
+        throw new NotFoundException(`Service area "${listing.serviceAreaId}" was not found.`);
+      }
     }
     const created = await this.prisma.$transaction(async (tx) => {
       const user = await tx.user.create({
@@ -103,6 +137,17 @@ export class UsersService {
           provider: {
             create: {
               profilePic: dto.profilePic,
+              about: listing.about?.trim() ?? '',
+              photos: listing.photos ?? [],
+              address: listing.address?.trim() ?? '',
+              lat: listing.lat ?? 0,
+              lng: listing.lng ?? 0,
+              serviceAreaId: listing.serviceAreaId ?? null,
+              visitCharges: listing.visitCharges ?? 0,
+              priceMin: listing.priceMin ?? 0,
+              priceMax: listing.priceMax ?? 0,
+              priceUnit: listing.priceUnit ?? 'PER_VISIT',
+              availability: (listing.availability ?? {}) as object,
               // Every new provider starts the month with 40 coins.
               tokenWallet: { create: { balance: 40 } },
             },
@@ -190,7 +235,7 @@ export class UsersService {
 
   async update(id: string, dto: UpdateUserDto): Promise<UserEntity> {
     await this.findOne(id);
-    const { profilePic, password, actorId, ...rest } = dto;
+    const { profilePic, password, actorId, providerListing, ...rest } = dto;
     // Status-change guard. The target check above runs first, so an
     // unknown target is a 404 as before; this guard then runs before
     // any write, and a rejected change writes nothing. A request
@@ -226,11 +271,58 @@ export class UsersService {
       data.password = await bcrypt.hash(password, 10);
     }
     await this.prisma.user.update({ where: { id }, data });
-    // A new profile picture goes on the provider row, if one exists.
-    if (profilePic !== undefined) {
+    // Profile picture + listing fields go on the provider row.
+    if (profilePic !== undefined || providerListing) {
       const provider = await this.prisma.provider.findUnique({ where: { userId: id } });
       if (provider) {
-        await this.prisma.provider.update({ where: { id: provider.id }, data: { profilePic } });
+        if (providerListing?.serviceAreaId) {
+          const area = await this.prisma.serviceArea.findUnique({
+            where: { id: providerListing.serviceAreaId },
+          });
+          if (!area) {
+            throw new NotFoundException(
+              `Service area "${providerListing.serviceAreaId}" was not found.`,
+            );
+          }
+        }
+        await this.prisma.$transaction(async (tx) => {
+          await tx.provider.update({
+            where: { id: provider.id },
+            data: {
+              ...(profilePic !== undefined ? { profilePic } : {}),
+              ...(providerListing?.about !== undefined
+                ? { about: providerListing.about.trim() }
+                : {}),
+              ...(providerListing?.photos !== undefined ? { photos: providerListing.photos } : {}),
+              ...(providerListing?.address !== undefined
+                ? { address: providerListing.address.trim() }
+                : {}),
+              ...(providerListing?.lat !== undefined ? { lat: providerListing.lat } : {}),
+              ...(providerListing?.lng !== undefined ? { lng: providerListing.lng } : {}),
+              ...(providerListing?.serviceAreaId !== undefined
+                ? { serviceAreaId: providerListing.serviceAreaId }
+                : {}),
+              ...(providerListing?.visitCharges !== undefined
+                ? { visitCharges: providerListing.visitCharges }
+                : {}),
+              ...(providerListing?.priceMin !== undefined
+                ? { priceMin: providerListing.priceMin }
+                : {}),
+              ...(providerListing?.priceMax !== undefined
+                ? { priceMax: providerListing.priceMax }
+                : {}),
+              ...(providerListing?.priceUnit !== undefined
+                ? { priceUnit: providerListing.priceUnit }
+                : {}),
+              ...(providerListing?.availability !== undefined
+                ? { availability: providerListing.availability as object }
+                : {}),
+            },
+          });
+          if (providerListing) {
+            await this.providerServices.syncBookableFromProvider(tx, provider.id);
+          }
+        });
       }
     }
     return this.findOne(id);

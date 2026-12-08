@@ -181,6 +181,22 @@ model Provider {
   idCardFront String?              @map("id_card_front")
   idCardBack  String?              @map("id_card_back")
   profilePic  String?              @map("profile_pic")
+  // Profile listing (moved off provider_services): about, photos,
+  // real map address/coords, service area, visit fee, price range,
+  // unit and weekly availability. Category work stays on
+  // provider_services (per category + experience).
+  about         String     @default("")
+  photos        String[]   @default([])
+  address       String     @default("")
+  lat           Float      @default(0)
+  lng           Float      @default(0)
+  serviceAreaId String?    @map("service_area_id") @db.Uuid
+  serviceArea   ServiceArea? @relation(fields: [serviceAreaId], references: [id], onDelete: Restrict)
+  visitCharges  Float      @default(0) @map("visit_charges")
+  priceMin      Float      @default(0) @map("price_min")
+  priceMax      Float      @default(0) @map("price_max")
+  priceUnit     PriceUnit  @default(PER_VISIT) @map("price_unit")
+  availability  Json       @default("{}")
   services    Service[]
   bids        Bid[]
   tokenWallet ProviderTokenWallet?
@@ -192,6 +208,7 @@ model Provider {
   createdAt   DateTime             @default(now()) @map("created_at")
   updatedAt   DateTime             @updatedAt @map("updated_at")
 
+  @@index([serviceAreaId])
   @@map("providers")
 }
 
@@ -225,13 +242,15 @@ model ServiceCategory {
 }
 
 model ServiceArea {
-  id        String    @id @default(uuid()) @db.Uuid
-  name      String
-  slug      String    @unique
-  isActive  Boolean   @default(true) @map("is_active")
-  services  Service[]
-  createdAt DateTime  @default(now()) @map("created_at")
-  updatedAt DateTime  @updatedAt @map("updated_at")
+  id               String            @id @default(uuid()) @db.Uuid
+  name             String
+  nameRoman        String            @default("") @map("name_roman")
+  slug             String            @unique
+  isActive         Boolean           @default(true) @map("is_active")
+  services         Service[]
+  providers        Provider[]
+  createdAt        DateTime          @default(now()) @map("created_at")
+  updatedAt        DateTime          @updatedAt @map("updated_at")
 
   @@map("service_areas")
 }
@@ -257,39 +276,22 @@ model ServiceSubcategory {
   @@map("service_subcategories")
 }
 
-// ONE ROW PER (provider x main category): this table IS the
-// category-assignment table for a provider's service profile.
-// There are no separate ProviderServiceCategory /
-// ProviderServiceSubcategory join tables. The subcategories a
-// provider offers under the row's main category are stored on
-// the row itself, as subcategoryIds (an array of
-// ServiceSubcategory ids).
-//
-// DENORMALIZATION JUSTIFICATION: array elements cannot carry a
-// foreign-key constraint, and the only normalized shape would
-// be the banned join table. Integrity is therefore enforced in
-// validated service code, in one transaction per write (see
-// ProviderServicesService): the category must exist, every id
-// must exist in service_subcategories, every subcategory's
-// mainCategoryId must equal the row's categoryId, no duplicates
-// are allowed in the array, the array length must fit the
-// applicable admin limit, at most 3 rows per provider, and
-// exactly one row per provider is primary. Unique violations
-// surface as conflicts.
-//
-// The at-most-one-primary rule has a database backstop Prisma
-// cannot declare: a partial unique index in the migration SQL
-// (CREATE UNIQUE INDEX ... WHERE is_primary). It is not
-// deferrable, so writes demote existing primaries before
-// promoting the new one, inside the same transaction.
+// ONE ROW PER (provider × main category): category assignment +
+// experience only. Profile listing (about, address, price range,
+// etc.) lives on `providers`. Bookable `services` sync from the
+// provider profile + primary assignment. Integrity (1–3 rows, one
+// primary, subcategory fit/limits) is enforced in
+// ProviderServicesService.
 model ProviderService {
   id             String          @id @default(uuid()) @db.Uuid
   providerId     String          @map("provider_id") @db.Uuid
   provider       Provider        @relation(fields: [providerId], references: [id], onDelete: Cascade)
   categoryId     String          @map("category_id") @db.Uuid
   category       ServiceCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  // Subcategories under this main category (UUID array — not a join table).
   subcategoryIds String[]        @default([]) @map("subcategory_ids")
   isPrimary      Boolean         @default(false) @map("is_primary")
+  experience     Float           @default(0)
   services       Service[]
   createdAt      DateTime        @default(now()) @map("created_at")
   updatedAt      DateTime        @updatedAt @map("updated_at")
@@ -297,20 +299,6 @@ model ProviderService {
   @@unique([providerId, categoryId])
   @@index([categoryId])
   @@map("provider_services")
-}
-
-// City filter for the Karigar search. Seeded with the same 7
-// localities as service_areas; Saeed may rename or extend the list.
-model ServiceCity {
-  id        String   @id @default(uuid()) @db.Uuid
-  name      String
-  nameRoman String   @default("") @map("name_roman")
-  slug      String   @unique
-  isActive  Boolean  @default(true) @map("is_active")
-  createdAt DateTime @default(now()) @map("created_at")
-  updatedAt DateTime @updatedAt @map("updated_at")
-
-  @@map("service_cities")
 }
 
 model Service {

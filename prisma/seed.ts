@@ -1,5 +1,8 @@
 // Seeds the database with roles, areas, categories and three demo
-// users (admin, provider, seeker) plus two services for the provider.
+// users (admin, provider, seeker) plus a provider_services profile
+// (up to 3 categories) and one bookable services row for the primary
+// category — matching signup + dashboard details (no specialty /
+// custom title / radius beyond defaults).
 // Safe to run more than once: every record is upserted by its unique
 // field, so re-running it changes nothing.
 //
@@ -20,13 +23,13 @@ try {
 const prisma = new PrismaClient();
 
 const AREAS = [
-  { name: 'Depalpur', slug: 'depalpur' },
-  { name: 'Haveli Lakha', slug: 'haveli-lakha' },
-  { name: 'Hujra Shah Muqeem', slug: 'hujra-shah-muqeem' },
-  { name: 'Basirpur', slug: 'basirpur' },
-  { name: 'Okara City', slug: 'okara-city' },
-  { name: 'Okara Cantt', slug: 'okara-cantt' },
-  { name: 'Other', slug: 'other' },
+  { name: 'Depalpur', nameRoman: 'Depalpur', slug: 'depalpur' },
+  { name: 'Haveli Lakha', nameRoman: 'Haveli Lakha', slug: 'haveli-lakha' },
+  { name: 'Hujra Shah Muqeem', nameRoman: 'Hujra Shah Muqeem', slug: 'hujra-shah-muqeem' },
+  { name: 'Basirpur', nameRoman: 'Basirpur', slug: 'basirpur' },
+  { name: 'Okara City', nameRoman: 'Okara City', slug: 'okara-city' },
+  { name: 'Okara Cantt', nameRoman: 'Okara Cantt', slug: 'okara-cantt' },
+  { name: 'Other', nameRoman: 'Other', slug: 'other' },
 ];
 
 const CATEGORIES = [
@@ -110,25 +113,15 @@ async function main(): Promise<void> {
     roles[roleName] = role.id;
   }
 
-  // Service areas
+  // Service areas (canonical localities — also used as the city filter).
   const areas: Record<string, string> = {};
   for (const area of AREAS) {
     const row = await prisma.serviceArea.upsert({
       where: { slug: area.slug },
-      update: { name: area.name },
+      update: { name: area.name, nameRoman: area.nameRoman },
       create: { ...area, isActive: true },
     });
     areas[area.slug] = row.id;
-  }
-
-  // Service cities: the same 7 localities as the areas above. The
-  // list is flagged to Saeed — he may rename or extend it.
-  for (const area of AREAS) {
-    await prisma.serviceCity.upsert({
-      where: { slug: area.slug },
-      update: { name: area.name, nameRoman: area.name },
-      create: { name: area.name, nameRoman: area.name, slug: area.slug, isActive: true },
-    });
   }
 
   // Service categories
@@ -220,56 +213,122 @@ async function main(): Promise<void> {
     }
   }
 
-  // Two demo services for the seeded provider.
-  const demoServices = [
-    {
-      title: 'Fan, wiring and switch board work',
-      description: 'Fan, wiring, UPS aur switch board ka kaam.',
-      categorySlug: 'electrician',
-      areaSlug: 'depalpur',
+  // Demo provider service profile (signup shape): up to 3 categories,
+  // subcategoryIds as an array per row, experience on each row.
+  const electricianSubs = await prisma.serviceSubcategory.findMany({
+    where: { mainCategoryId: categories.electrician },
+    orderBy: { name: 'asc' },
+  });
+  const handymanSubs = await prisma.serviceSubcategory.findMany({
+    where: { mainCategoryId: categories.handyman },
+    orderBy: { name: 'asc' },
+  });
+  const availability = { days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'], hours: '9am-6pm' };
+  // Listing fields live on providers (about, address, price range, …).
+  await prisma.provider.update({
+    where: { id: providerId },
+    data: {
+      about: 'Fan, wiring, UPS aur switch board ka kaam.',
+      address: 'Depalpur main bazaar',
       lat: 30.66,
       lng: 73.65,
-      priceAmount: 1500,
+      serviceAreaId: areas.depalpur,
       visitCharges: 200,
+      priceMin: 1000,
+      priceMax: 3000,
+      priceUnit: 'PER_VISIT',
+      availability,
+      photos: [],
     },
-    {
-      title: 'General home repair and fitting work',
-      description: 'General home repair, fitting and everyday labour work.',
-      categorySlug: 'handyman',
-      areaSlug: 'basirpur',
-      lat: 30.7,
-      lng: 73.6,
-      priceAmount: 1000,
-      visitCharges: 150,
+  });
+  const electricianProfile = await prisma.providerService.upsert({
+    where: {
+      providerId_categoryId: {
+        providerId,
+        categoryId: categories.electrician,
+      },
     },
-  ];
-  const availability = { days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'], hours: '9am-6pm' };
-  for (const demo of demoServices) {
-    const existing = await prisma.service.findFirst({
-      where: { providerId, title: demo.title },
+    update: {
+      subcategoryIds: electricianSubs.map((s) => s.id),
+      isPrimary: true,
+      experience: 8,
+    },
+    create: {
+      providerId,
+      categoryId: categories.electrician,
+      subcategoryIds: electricianSubs.map((s) => s.id),
+      isPrimary: true,
+      experience: 8,
+    },
+  });
+  await prisma.providerService.upsert({
+    where: {
+      providerId_categoryId: {
+        providerId,
+        categoryId: categories.handyman,
+      },
+    },
+    update: {
+      subcategoryIds: handymanSubs.map((s) => s.id),
+      isPrimary: false,
+      experience: 5,
+    },
+    create: {
+      providerId,
+      categoryId: categories.handyman,
+      subcategoryIds: handymanSubs.map((s) => s.id),
+      isPrimary: false,
+      experience: 5,
+    },
+  });
+
+  // One bookable service for the primary category (synced from
+  // providers listing + primary assignment).
+  const primaryCategory = await prisma.serviceCategory.findUniqueOrThrow({
+    where: { id: categories.electrician },
+  });
+  const existingPrimary = await prisma.service.findFirst({
+    where: { providerId, categoryId: categories.electrician },
+  });
+  const serviceData = {
+    title: primaryCategory.name,
+    description: 'Fan, wiring, UPS aur switch board ka kaam.',
+    address: 'Depalpur main bazaar',
+    lat: 30.66,
+    lng: 73.65,
+    radiusKm: 10,
+    priceAmount: 1000,
+    priceUnit: 'PER_VISIT' as const,
+    availability,
+    status: 'ACTIVE' as const,
+    serviceAreaId: areas.depalpur,
+    experience: 8,
+    visitCharges: 200,
+    specialty: [] as string[],
+    providerServiceId: electricianProfile.id,
+    imageUrl: '',
+  };
+  if (existingPrimary) {
+    await prisma.service.update({
+      where: { id: existingPrimary.id },
+      data: serviceData,
     });
-    if (!existing) {
-      await prisma.service.create({
-        data: {
-          providerId,
-          title: demo.title,
-          description: demo.description,
-          address: '',
-          lat: demo.lat,
-          lng: demo.lng,
-          radiusKm: 10,
-          priceAmount: demo.priceAmount,
-          priceUnit: 'PER_VISIT',
-          availability,
-          status: 'ACTIVE',
-          categoryId: categories[demo.categorySlug],
-          serviceAreaId: areas[demo.areaSlug],
-          experience: 8,
-          visitCharges: demo.visitCharges,
-        },
-      });
-    }
+  } else {
+    await prisma.service.create({
+      data: {
+        providerId,
+        categoryId: categories.electrician,
+        ...serviceData,
+      },
+    });
   }
+  // Drop legacy extra services so the demo matches the 1-service rule.
+  await prisma.service.deleteMany({
+    where: {
+      providerId,
+      NOT: { categoryId: categories.electrician },
+    },
+  });
 
   // Platform settings: one row, keyed "platform". update is
   // empty on purpose — an admin-changed value must survive a
@@ -291,7 +350,7 @@ async function main(): Promise<void> {
   });
 
   console.log(
-    `Seed done: 3 roles, 7 areas, 7 cities, 10 categories, ${subcategoryCount} subcategories, 3 users, 2 services, provider wallet, platform settings.`,
+    `Seed done: 3 roles, 7 areas, 10 categories, ${subcategoryCount} subcategories, 3 users, provider_services profile + 1 primary service, provider wallet, platform settings.`,
   );
 }
 

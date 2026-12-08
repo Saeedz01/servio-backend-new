@@ -16,6 +16,7 @@ import type { PrismaService } from '../../prisma/prisma.service.js';
 // controls. No real database is touched.
 function makePrismaMock() {
   return {
+    serviceArea: { findUnique: vi.fn() },
     user: {
       findUnique: vi.fn(),
       findMany: vi.fn(),
@@ -117,6 +118,20 @@ describe('UsersService', () => {
         isPrimary: true,
       },
     ];
+    const listing = {
+      about: 'Fan wiring',
+      address: 'Depalpur main bazaar',
+      lat: 30.66,
+      lng: 73.65,
+      serviceAreaId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      visitCharges: 200,
+      priceMin: 1000,
+      priceMax: 3000,
+      priceUnit: 'PER_VISIT' as const,
+      availability: { days: ['Mon'], hours: '9-5' },
+      photos: [] as string[],
+    };
+    prisma.serviceArea = { findUnique: vi.fn().mockResolvedValue({ id: listing.serviceAreaId }) } as never;
 
     const created = await service.register({
       name: 'Rafiq Ahmed',
@@ -124,6 +139,7 @@ describe('UsersService', () => {
       password: 'secret1',
       role: 'provider',
       serviceProfile: { assignments },
+      providerListing: listing,
     });
 
     expect(created).not.toHaveProperty('password');
@@ -143,6 +159,7 @@ describe('UsersService', () => {
       userRow({ name: data.name, phone: data.phone, password: data.password }),
     );
     prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    prisma.serviceArea = { findUnique: vi.fn().mockResolvedValue({ id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd' }) } as never;
     const providerServices = {
       createProfileRows: vi
         .fn()
@@ -168,6 +185,18 @@ describe('UsersService', () => {
               isPrimary: true,
             },
           ],
+        },
+        providerListing: {
+          about: 'Fan wiring',
+          address: 'Depalpur',
+          lat: 30.66,
+          lng: 73.65,
+          serviceAreaId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+          visitCharges: 200,
+          priceMin: 1000,
+          priceMax: 3000,
+          priceUnit: 'PER_VISIT',
+          photos: [],
         },
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
@@ -220,8 +249,19 @@ describe('UsersService', () => {
       subcategoryIds: ['77777777-7777-4777-8777-777777777777'],
       isPrimary: true,
     };
+    const listing = {
+      about: 'About',
+      address: 'Depalpur',
+      serviceAreaId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      priceMin: 1000,
+      priceMax: 3000,
+    };
     expect(
-      createUserSchema.safeParse({ ...base, serviceProfile: { assignments: [good] } }).success,
+      createUserSchema.safeParse({
+        ...base,
+        serviceProfile: { assignments: [good] },
+        providerListing: listing,
+      }).success,
     ).toBe(true);
     expect(
       createUserSchema.safeParse({
