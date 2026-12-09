@@ -19,8 +19,14 @@ async function bootstrap() {
   // Validates every @Body({ schema }) / @Query({ schema }) against its
   // Zod schema. Invalid bodies get a 400 with readable messages.
   app.useGlobalPipes(new StandardSchemaValidationPipe());
-  // The Next.js frontend runs on http://localhost:3000 in development.
-  app.enableCors({ origin: 'http://localhost:3000' });
+  // FRONTEND_URL = live Vercel/custom frontend origin (comma-separated OK).
+  const corsOrigins = (process.env.FRONTEND_URL || 'http://localhost:3000')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+  app.enableCors({
+    origin: corsOrigins.length === 1 ? corsOrigins[0] : corsOrigins,
+  });
   await app.listen(process.env.PORT ?? 3000);
 }
 await bootstrap();
