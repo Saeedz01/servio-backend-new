@@ -28,13 +28,20 @@ async function bootstrap() {
   // Validates every @Body({ schema }) / @Query({ schema }) against its
   // Zod schema. Invalid bodies get a 400 with readable messages.
   app.useGlobalPipes(new StandardSchemaValidationPipe());
-  // FRONTEND_URL = live Vercel/custom frontend origin (comma-separated OK).
+  // FRONTEND_URL = live frontend origin(s), comma-separated.
+  // Also allow any *.vercel.app preview so CORS does not block deploys.
   const corsOrigins = (process.env.FRONTEND_URL || 'http://localhost:3000')
     .split(',')
     .map((o) => o.trim())
     .filter(Boolean);
   app.enableCors({
-    origin: corsOrigins.length === 1 ? corsOrigins[0] : corsOrigins,
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      if (corsOrigins.includes(origin)) return callback(null, true);
+      if (/^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin)) return callback(null, true);
+      return callback(null, false);
+    },
+    credentials: true,
   });
   await app.listen(process.env.PORT ?? 3000);
 }
