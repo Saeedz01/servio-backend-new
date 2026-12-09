@@ -15,18 +15,28 @@ import { ProviderServicesModule } from './modules/provider-services/provider-ser
 import { SettingsModule } from './modules/settings/settings.module.js';
 import { RealtimeModule } from './realtime/realtime.module.js';
 
+const observeKey = process.env.OBSERVE_APP_KEY?.trim();
+const observeSecret = process.env.OBSERVE_APP_SECRET?.trim();
+const observeEnabled =
+  !!observeKey &&
+  !!observeSecret &&
+  observeKey !== 'YOUR_APP_KEY' &&
+  observeSecret !== 'YOUR_APP_SECRET';
+
 export const { ObserveModule, ObserveInstrument } = createObserveModule();
 
 @Module({
   imports: [
-    // Distributed tracing, auto-correlated logs, request/job metrics, error
-    // telemetry, alarms, and more — out of the box. Sign up at https://observe.nestjs.com,
-    // then run `npx @nestjs/observe link` to write your key pair into .env.
-    ObserveModule.forRoot({
-      appKey: process.env.OBSERVE_APP_KEY ?? 'YOUR_APP_KEY',
-      appSecret: process.env.OBSERVE_APP_SECRET ?? 'YOUR_APP_SECRET',
-      serviceId: 'servio-backend',
-    }),
+    // Distributed tracing — only when real Observe keys are set (skip placeholders on Vercel).
+    ...(observeEnabled
+      ? [
+          ObserveModule.forRoot({
+            appKey: observeKey!,
+            appSecret: observeSecret!,
+            serviceId: 'servio-backend',
+          }),
+        ]
+      : []),
     PrismaModule,
     RealtimeModule,
     UsersModule,

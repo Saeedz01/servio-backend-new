@@ -6,9 +6,18 @@ import { IoAdapter } from '@nestjs/platform-socket.io';
 import { AppModule, ObserveInstrument } from './app.module.js';
 
 async function bootstrap() {
-  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
-    instrument: ObserveInstrument,
-  });
+  const observeKey = process.env.OBSERVE_APP_KEY?.trim();
+  const observeSecret = process.env.OBSERVE_APP_SECRET?.trim();
+  const observeEnabled =
+    !!observeKey &&
+    !!observeSecret &&
+    observeKey !== 'YOUR_APP_KEY' &&
+    observeSecret !== 'YOUR_APP_SECRET';
+
+  const app = await NestFactory.create<NestExpressApplication>(
+    AppModule,
+    observeEnabled ? { instrument: ObserveInstrument } : undefined,
+  );
   // Socket.io adapter for the realtime gateway (ServioGateway).
   app.useWebSocketAdapter(new IoAdapter(app));
   // Service photos are sent as base64 data URLs in JSON; the default
@@ -29,4 +38,4 @@ async function bootstrap() {
   });
   await app.listen(process.env.PORT ?? 3000);
 }
-await bootstrap();
+void bootstrap();
