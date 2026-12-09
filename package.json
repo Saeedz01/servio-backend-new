@@ -9,6 +9,14 @@
   "engines": {
     "node": ">=20 <=22"
   },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "@prisma/client",
+      "@prisma/engines",
+      "prisma",
+      "esbuild"
+    ]
+  },
   "scripts": {
     "postinstall": "prisma generate",
     "build": "prisma generate && nest build",

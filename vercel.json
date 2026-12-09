@@ -2,5 +2,5 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "nestjs",
   "installCommand": "pnpm install",
-  "buildCommand": "prisma generate && nest build"
+  "buildCommand": "pnpm run build"
 }
