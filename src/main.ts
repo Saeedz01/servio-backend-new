@@ -4,6 +4,7 @@ import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { IoAdapter } from '@nestjs/platform-socket.io';
 import { AppModule, ObserveInstrument } from './app.module.js';
+import { PrismaExceptionFilter } from './prisma/prisma-exception.filter.js';
 
 async function bootstrap() {
   const observeKey = process.env.OBSERVE_APP_KEY?.trim();
@@ -28,6 +29,11 @@ async function bootstrap() {
   // Validates every @Body({ schema }) / @Query({ schema }) against its
   // Zod schema. Invalid bodies get a 400 with readable messages.
   app.useGlobalPipes(new StandardSchemaValidationPipe());
+  // Turns known Prisma errors into proper statuses instead of the
+  // bare Nest 500 "Internal server error" (missing table/column
+  // from an unapplied migration -> 503, unique/FK violations ->
+  // 409/404). HttpExceptions pass through untouched.
+  app.useGlobalFilters(new PrismaExceptionFilter());
   // FRONTEND_URL = live frontend origin(s), comma-separated.
   // Also allow any *.vercel.app preview so CORS does not block deploys.
   const corsOrigins = (process.env.FRONTEND_URL || 'http://localhost:3000')
