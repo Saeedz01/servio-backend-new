@@ -317,20 +317,36 @@ export class ProviderServicesService {
     return entity;
   }
 
+  // Run profile assignment checks outside an interactive
+  // transaction. Register calls this before opening the Neon
+  // write TX so findMany/settings work do not burn the short
+  // serverless transaction window (P2028 on Vercel).
+  async validateAssignments(
+    assignments: ServiceProfileAssignmentDto[],
+  ): Promise<void> {
+    this.assertAssignmentShape(assignments);
+    await this.assertAssignmentsExist(this.prisma, assignments);
+    const settings = await this.settings.getSettings();
+    this.assertSubcategoryLimits(assignments, settings);
+  }
+
   // Create a new provider's profile rows inside the caller's
   // transaction (used by UsersService.register, so a failed
   // profile write rolls the user, provider row and wallet back
-  // with it). Validates exactly like the PUT path: shape,
-  // existence, cross-category fit and the current limits.
+  // with it). Validates exactly like the PUT path unless the
+  // caller already ran validateAssignments().
   async createProfileRows(
     tx: Prisma.TransactionClient,
     providerId: string,
     assignments: ServiceProfileAssignmentDto[],
+    options?: { alreadyValidated?: boolean },
   ): Promise<ProviderService[]> {
-    this.assertAssignmentShape(assignments);
-    await this.assertAssignmentsExist(tx, assignments);
-    const settings = await this.settings.getSettings(tx);
-    this.assertSubcategoryLimits(assignments, settings);
+    if (!options?.alreadyValidated) {
+      this.assertAssignmentShape(assignments);
+      await this.assertAssignmentsExist(tx, assignments);
+      const settings = await this.settings.getSettings(tx);
+      this.assertSubcategoryLimits(assignments, settings);
+    }
     try {
       const rows: ProviderService[] = [];
       for (const assignment of assignments) {
@@ -489,10 +505,17 @@ export class ProviderServicesService {
         where: { providerId: primary.providerId },
         orderBy: { createdAt: 'asc' },
       }));
+    // Prefer a compact image on the bookable row. Huge data-URL
+    // gallery photos stay on provider.photos; embedding them here
+    // during register doubles the TX payload and trips Neon P2028
+    // on serverless.
+    const firstPhoto = provider.photos[0] || provider.profilePic || '';
+    const imageUrl =
+      firstPhoto.startsWith('data:') && firstPhoto.length > 2048 ? '' : firstPhoto;
     const data = {
       title,
       description: provider.about,
-      imageUrl: provider.photos[0] || '',
+      imageUrl,
       address: provider.address,
       lat: provider.lat,
       lng: provider.lng,

@@ -127,48 +127,70 @@ export class UsersService {
         throw new NotFoundException(`Service area "${listing.serviceAreaId}" was not found.`);
       }
     }
-    const created = await this.prisma.$transaction(async (tx) => {
-      const user = await tx.user.create({
-        data: {
-          name: dto.name,
-          phone: dto.phone,
-          password,
-          roleId: role.id,
-          provider: {
-            create: {
-              profilePic: dto.profilePic,
-              about: listing.about?.trim() ?? '',
-              photos: listing.photos ?? [],
-              address: listing.address?.trim() ?? '',
-              lat: listing.lat ?? 0,
-              lng: listing.lng ?? 0,
-              serviceAreaId: listing.serviceAreaId ?? null,
-              visitCharges: listing.visitCharges ?? 0,
-              priceMin: listing.priceMin ?? 0,
-              priceMax: listing.priceMax ?? 0,
-              priceUnit: listing.priceUnit ?? 'PER_VISIT',
-              availability: (listing.availability ?? {}) as object,
-              // Every new provider starts the month with 40 coins.
-              tokenWallet: { create: { balance: 40 } },
+    // Validate categories/limits before the write TX so Neon
+    // interactive transactions on Vercel stay short (avoids P2028).
+    await this.providerServices.validateAssignments(serviceProfile.assignments);
+    const photos = listing.photos ?? [];
+    const profilePic = dto.profilePic;
+    // Keep the interactive TX lean: large data-URL photos are
+    // written after commit. Embedding them inside the TX was
+    // closing the Neon transaction mid-flight (P2028).
+    const created = await this.prisma.$transaction(
+      async (tx) => {
+        const user = await tx.user.create({
+          data: {
+            name: dto.name,
+            phone: dto.phone,
+            password,
+            roleId: role.id,
+            provider: {
+              create: {
+                about: listing.about?.trim() ?? '',
+                photos: [],
+                address: listing.address?.trim() ?? '',
+                lat: listing.lat ?? 0,
+                lng: listing.lng ?? 0,
+                serviceAreaId: listing.serviceAreaId ?? null,
+                visitCharges: listing.visitCharges ?? 0,
+                priceMin: listing.priceMin ?? 0,
+                priceMax: listing.priceMax ?? 0,
+                priceUnit: listing.priceUnit ?? 'PER_VISIT',
+                availability: (listing.availability ?? {}) as object,
+                // Every new provider starts the month with 40 coins.
+                tokenWallet: { create: { balance: 40 } },
+              },
             },
           },
+          include: userInclude,
+        });
+        if (!user.provider) {
+          throw new Error('Provider row was not created during registration.');
+        }
+        await this.providerServices.createProfileRows(
+          tx,
+          user.provider.id,
+          serviceProfile.assignments,
+          { alreadyValidated: true },
+        );
+        const full = await tx.user.findUnique({ where: { id: user.id }, include: userInclude });
+        if (!full) {
+          throw new NotFoundException(`User "${user.id}" was not found.`);
+        }
+        return full;
+      },
+      { maxWait: 15_000, timeout: 60_000 },
+    );
+    if (created.provider && (photos.length > 0 || profilePic)) {
+      await this.prisma.provider.update({
+        where: { id: created.provider.id },
+        data: {
+          ...(profilePic ? { profilePic } : {}),
+          ...(photos.length > 0 ? { photos } : {}),
         },
-        include: userInclude,
       });
-      if (!user.provider) {
-        throw new Error('Provider row was not created during registration.');
-      }
-      await this.providerServices.createProfileRows(
-        tx,
-        user.provider.id,
-        serviceProfile.assignments,
-      );
-      const full = await tx.user.findUnique({ where: { id: user.id }, include: userInclude });
-      if (!full) {
-        throw new NotFoundException(`User "${user.id}" was not found.`);
-      }
-      return full;
-    });
+      created.provider.profilePic = profilePic ?? created.provider.profilePic;
+      created.provider.photos = photos.length > 0 ? photos : created.provider.photos;
+    }
     return toUserEntity(created);
   }
 

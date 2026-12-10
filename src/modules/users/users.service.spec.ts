@@ -104,6 +104,7 @@ describe('UsersService', () => {
     );
     prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
     const providerServices = {
+      validateAssignments: vi.fn().mockResolvedValue(undefined),
       createProfileRows: vi.fn().mockResolvedValue([]),
     };
     const service = new UsersService(
@@ -144,11 +145,13 @@ describe('UsersService', () => {
 
     expect(created).not.toHaveProperty('password');
     expect(created.providerId).toBe('provider-1');
+    expect(providerServices.validateAssignments).toHaveBeenCalledWith(assignments);
     expect(prisma.$transaction).toHaveBeenCalledOnce();
     expect(providerServices.createProfileRows).toHaveBeenCalledOnce();
     const profileArg = providerServices.createProfileRows.mock.calls[0] as unknown[];
     expect(profileArg[1]).toBe('provider-1');
     expect(profileArg[2]).toEqual(assignments);
+    expect(profileArg[3]).toEqual({ alreadyValidated: true });
   });
 
   it('register: a failing profile write rejects the whole registration (nothing persists)', async () => {
@@ -161,6 +164,7 @@ describe('UsersService', () => {
     prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
     prisma.serviceArea = { findUnique: vi.fn().mockResolvedValue({ id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd' }) } as never;
     const providerServices = {
+      validateAssignments: vi.fn().mockResolvedValue(undefined),
       createProfileRows: vi
         .fn()
         .mockRejectedValue(new BadRequestException('Bad profile.')),
