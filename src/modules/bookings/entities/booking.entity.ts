@@ -1,5 +1,13 @@
 import type { Booking, BookingStatus, Service } from '@prisma/client';
 
+// Tokens charged to the provider for accepting a booking (and
+// unlocking both phone numbers). Charged once, atomically, inside
+// the accept transaction — never with a read-then-update. The
+// same value is exposed on every booking as unlockTokenCost, so
+// clients can derive wallet history without a ledger: an
+// accepted booking cost exactly this, once.
+export const BOOKING_UNLOCK_TOKEN_COST = 1;
+
 // The value phone numbers take while a booking is still locked.
 // The mapper below never returns real digits until the contact is
 // effectively unlocked, so the gate is server-side, not UI-only.
@@ -46,6 +54,9 @@ export interface BookingEntity {
   id: string;
   seekerId: string;
   serviceId: string;
+  // The category the seeker requested (one of the provider's
+  // assignments), or null when no category was named.
+  categoryId: string | null;
   address: string;
   lat: number;
   lng: number;
@@ -61,6 +72,12 @@ export interface BookingEntity {
   // grandfathered, visible forever). Clients compare it with
   // the current time to know whether the phones below are real.
   contactExpiresAt: Date | null;
+  // Tokens the accept charged for this booking: 1 once the
+  // booking is accepted (contactUnlocked), 0 while it is
+  // pending or declined. Together with status and createdAt,
+  // this is everything a client needs to derive the -1 wallet
+  // history entry for an acceptance — there is no ledger table.
+  unlockTokenCost: number;
   createdAt: Date;
   updatedAt: Date;
   seeker?: BookingSeekerSummary;
@@ -92,6 +109,7 @@ export function toBookingEntity(row: BookingRow): BookingEntity {
     id: row.id,
     seekerId: row.seekerId,
     serviceId: row.serviceId,
+    categoryId: row.categoryId ?? null,
     address: row.address,
     lat: row.lat,
     lng: row.lng,
@@ -100,6 +118,7 @@ export function toBookingEntity(row: BookingRow): BookingEntity {
     status: row.status,
     contactUnlocked: row.contactUnlocked,
     contactExpiresAt: row.contactExpiresAt ?? null,
+    unlockTokenCost: row.contactUnlocked ? BOOKING_UNLOCK_TOKEN_COST : 0,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };

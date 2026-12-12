@@ -10,7 +10,7 @@ function makePrismaMock() {
     provider: { findUnique: vi.fn() },
     serviceCategory: { findUnique: vi.fn(), findMany: vi.fn() },
     serviceArea: { findUnique: vi.fn(), findMany: vi.fn() },
-    providerService: { findUnique: vi.fn() },
+    providerService: { findUnique: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
     service: {
       count: vi.fn(),
       create: vi.fn(),
@@ -382,5 +382,88 @@ describe('ServicesService', () => {
 
     expect(found[0].provider?.status).toBe('SUSPENDED');
     expect(found[0].provider?.phone).toBe('03001234567');
+  });
+
+  it('findAll: attaches every provider_services assignment (primary + secondary) as categories', async () => {
+    const prisma = makePrismaMock();
+    prisma.service.findMany.mockResolvedValue([
+      serviceRow({ providerId: 'provider-1', categoryId: 'cat-electrician' }),
+      serviceRow({ id: 'service-2', providerId: 'provider-2', categoryId: 'cat-plumber' }),
+    ]);
+    prisma.providerService.findMany.mockResolvedValue([
+      {
+        providerId: 'provider-1',
+        categoryId: 'cat-electrician',
+        isPrimary: true,
+        subcategoryIds: ['sub-1'],
+      },
+      {
+        providerId: 'provider-1',
+        categoryId: 'cat-plumber',
+        isPrimary: false,
+        subcategoryIds: ['sub-2', 'sub-3'],
+      },
+      { providerId: 'provider-2', categoryId: 'cat-plumber', isPrimary: true, subcategoryIds: [] },
+    ]);
+    const service = new ServicesService(prisma as unknown as PrismaService);
+
+    const found = await service.findAll({ status: 'ACTIVE' });
+
+    expect(found[0].categories).toEqual([
+      { categoryId: 'cat-electrician', isPrimary: true, subcategoryIds: ['sub-1'] },
+      { categoryId: 'cat-plumber', isPrimary: false, subcategoryIds: ['sub-2', 'sub-3'] },
+    ]);
+    expect(found[1].categories).toEqual([
+      { categoryId: 'cat-plumber', isPrimary: true, subcategoryIds: [] },
+    ]);
+    // One grouped read for both providers, not one per row.
+    expect(prisma.providerService.findMany).toHaveBeenCalledTimes(1);
+    // The single bookable row per provider is unchanged.
+    expect(found[0].categoryId).toBe('cat-electrician');
+  });
+
+  it('findAll: a provider with no profile rows gets an empty categories list', async () => {
+    const prisma = makePrismaMock();
+    prisma.service.findMany.mockResolvedValue([serviceRow()]);
+    prisma.providerService.findMany.mockResolvedValue([]);
+    const service = new ServicesService(prisma as unknown as PrismaService);
+
+    const found = await service.findAll({});
+
+    expect(found[0].categories).toEqual([]);
+  });
+
+  it('findOne: attaches the provider assignments on the detail read', async () => {
+    const prisma = makePrismaMock();
+    prisma.service.findUnique.mockResolvedValue(
+      serviceRow({
+        providerId: 'provider-1',
+        categoryId: 'cat-electrician',
+        provider: { user: { status: 'ACTIVE' } },
+      }),
+    );
+    prisma.providerService.findMany.mockResolvedValue([
+      {
+        providerId: 'provider-1',
+        categoryId: 'cat-electrician',
+        isPrimary: true,
+        subcategoryIds: [],
+      },
+      {
+        providerId: 'provider-1',
+        categoryId: 'cat-plumber',
+        isPrimary: false,
+        subcategoryIds: ['sub-2'],
+      },
+    ]);
+    const service = new ServicesService(prisma as unknown as PrismaService);
+
+    const found = await service.findOne('service-1');
+
+    expect(found.categories).toEqual([
+      { categoryId: 'cat-electrician', isPrimary: true, subcategoryIds: [] },
+      { categoryId: 'cat-plumber', isPrimary: false, subcategoryIds: ['sub-2'] },
+    ]);
+    expect(found.provider).toBeUndefined();
   });
 });

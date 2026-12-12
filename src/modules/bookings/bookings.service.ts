@@ -14,12 +14,11 @@ import type { CreateBookingDto } from './dto/create-booking.dto.js';
 import type { ListBookingsQuery } from './dto/list-bookings.dto.js';
 import type { UpdateBookingDto } from './dto/update-booking.dto.js';
 import type { BookingActionDto } from './dto/booking-action.dto.js';
-import { toBookingEntity, type BookingEntity } from './entities/booking.entity.js';
-
-// Tokens charged to the provider for accepting a booking (and
-// unlocking both phone numbers). Charged once, atomically, inside
-// the accept transaction — never with a read-then-update.
-const ACCEPT_TOKEN_COST = 1;
+import {
+  BOOKING_UNLOCK_TOKEN_COST,
+  toBookingEntity,
+  type BookingEntity,
+} from './entities/booking.entity.js';
 
 const bookingInclude = {
   seeker: { select: { id: true, name: true, phone: true } },
@@ -88,11 +87,29 @@ export class BookingsService {
         `Service "${dto.serviceId}" is ${service.status} and cannot be booked. Only ACTIVE services can be booked.`,
       );
     }
+    // A named category must be one of the provider's registered
+    // assignments (primary or secondary): a booking cannot be
+    // requested for a category the provider never registered,
+    // and there is no second service row to book against. When
+    // no category is named, the booking is against the service
+    // row's own category and no check runs.
+    if (dto.categoryId) {
+      const assignments = await this.prisma.providerService.findMany({
+        where: { providerId: service.providerId },
+        select: { categoryId: true },
+      });
+      if (!assignments.some((row) => row.categoryId === dto.categoryId)) {
+        throw new BadRequestException(
+          `Category "${dto.categoryId}" is not one of the provider's registered categories.`,
+        );
+      }
+    }
 
     const row = await this.prisma.booking.create({
       data: {
         seekerId: dto.seekerId,
         serviceId: dto.serviceId,
+        ...(dto.categoryId ? { categoryId: dto.categoryId } : {}),
         address: dto.address,
         lat: dto.lat ?? 0,
         lng: dto.lng ?? 0,
@@ -174,12 +191,12 @@ export class BookingsService {
     }
     const updated = await this.prisma.$transaction(async (tx) => {
       const spent = await tx.providerTokenWallet.updateMany({
-        where: { providerId: dto.providerId, balance: { gte: ACCEPT_TOKEN_COST } },
-        data: { balance: { decrement: ACCEPT_TOKEN_COST } },
+        where: { providerId: dto.providerId, balance: { gte: BOOKING_UNLOCK_TOKEN_COST } },
+        data: { balance: { decrement: BOOKING_UNLOCK_TOKEN_COST } },
       });
       if (spent.count < 1) {
         throw new BadRequestException(
-          `Insufficient coins. Accepting a booking costs ${ACCEPT_TOKEN_COST} token.`,
+          `Insufficient coins. Accepting a booking costs ${BOOKING_UNLOCK_TOKEN_COST} token.`,
         );
       }
       const settings = await this.settings.getSettings(tx);

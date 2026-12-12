@@ -9,7 +9,11 @@ import { PrismaService } from '../../prisma/prisma.service.js';
 import type { CreateServiceDto } from './dto/create-service.dto.js';
 import type { UpdateServiceDto } from './dto/update-service.dto.js';
 import type { ListServicesQuery } from './dto/list-services.dto.js';
-import { toServiceEntity, type ServiceEntity } from './entities/service.entity.js';
+import {
+  toServiceEntity,
+  type ServiceCategoryAssignment,
+  type ServiceEntity,
+} from './entities/service.entity.js';
 
 // A provider has ONE service row: the service is the single
 // profile row for the provider's primary category (the 1–3
@@ -81,7 +85,12 @@ export class ServicesService {
   // whose provider's linked user is not ACTIVE, on top of the
   // caller's own filters — the provider phone in the joined
   // provider summary is left exactly as it is (masking it is an
-  // open decision for Saeed; see the batch report).
+  // open decision for Saeed; see the batch report). Each row
+  // also carries the provider's full category assignments from
+  // provider_services (primary + secondaries), so discovery
+  // counts and the request dropdown can offer secondary
+  // categories from this one response; the service row itself
+  // stays the single primary-category row.
   async findAll(query: ListServicesQuery): Promise<ServiceEntity[]> {
     const services = await this.prisma.service.findMany({
       where: {
@@ -101,7 +110,45 @@ export class ServicesService {
       },
       orderBy: { createdAt: 'desc' },
     });
-    return services.map(toServiceEntity);
+    const assignments = await this.assignmentsByProvider([
+      ...new Set(services.map((service) => service.providerId)),
+    ]);
+    return services.map((service) =>
+      toServiceEntity(service, assignments.get(service.providerId) ?? []),
+    );
+  }
+
+  // The provider_services assignments for a set of providers,
+  // grouped by provider: primary first, then category id, so the
+  // order is deterministic. Providers with no profile rows get
+  // no entry (callers default to an empty list).
+  private async assignmentsByProvider(
+    providerIds: string[],
+  ): Promise<Map<string, ServiceCategoryAssignment[]>> {
+    const grouped = new Map<string, ServiceCategoryAssignment[]>();
+    if (providerIds.length === 0) {
+      return grouped;
+    }
+    const rows = await this.prisma.providerService.findMany({
+      where: { providerId: { in: providerIds } },
+      select: {
+        providerId: true,
+        categoryId: true,
+        isPrimary: true,
+        subcategoryIds: true,
+      },
+      orderBy: [{ isPrimary: 'desc' }, { categoryId: 'asc' }],
+    });
+    for (const row of rows) {
+      const list = grouped.get(row.providerId) ?? [];
+      list.push({
+        categoryId: row.categoryId,
+        isPrimary: row.isPrimary,
+        subcategoryIds: [...row.subcategoryIds],
+      });
+      grouped.set(row.providerId, list);
+    }
+    return grouped;
   }
 
   // Seeker-facing read: a service whose provider's linked user is
@@ -109,7 +156,8 @@ export class ServicesService {
   // service). The provider user is joined for the status check
   // only and is stripped before the entity is built, so the
   // returned shape is unchanged from before (no provider summary
-  // is added here, and the phone handling is untouched).
+  // is added here, and the phone handling is untouched). The
+  // provider's category assignments are attached, as on the list.
   async findOne(id: string): Promise<ServiceEntity> {
     const service = await this.prisma.service.findUnique({
       where: { id },
@@ -118,8 +166,9 @@ export class ServicesService {
     if (!service || service.provider.user.status !== 'ACTIVE') {
       throw new NotFoundException(`Service "${id}" was not found.`);
     }
+    const assignments = await this.assignmentsByProvider([service.providerId]);
     const { provider: _provider, ...row } = service;
-    return toServiceEntity(row);
+    return toServiceEntity(row, assignments.get(service.providerId) ?? []);
   }
 
   // Existence check for update/remove, without the seeker-visibility

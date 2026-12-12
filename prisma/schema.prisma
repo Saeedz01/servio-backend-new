@@ -348,6 +348,14 @@ model Booking {
   seeker          User          @relation(fields: [seekerId], references: [id], onDelete: Cascade)
   serviceId       String        @map("service_id") @db.Uuid
   service         Service       @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  // The category the seeker requested, when the request names
+  // one of the provider's registered categories (primary or
+  // secondary — see provider_services). NULL for requests made
+  // against the service row with no category named. Validated
+  // against the provider's assignments at write time; there is
+  // deliberately no relation, so category changes never cascade
+  // into bookings.
+  categoryId      String?       @map("category_id") @db.Uuid
   address         String        @default("")
   lat             Float         @default(0)
   lng             Float         @default(0)

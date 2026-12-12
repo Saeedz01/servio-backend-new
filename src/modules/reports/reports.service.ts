@@ -18,6 +18,7 @@ import {
   toReportEntity,
   toReportListItem,
   type ReportDetail,
+  type ReportDetailRow,
   type ReportEntity,
   type ReportListItem,
   type StrikeContext,
@@ -118,16 +119,54 @@ export class ReportsService {
     return toReportEntity(row);
   }
 
-  // Admin list, newest first, with reporter / reported summaries,
+  // List, newest first, with reporter / reported summaries,
   // booking details for SERVICE_REQUEST reports, and the strike
-  // context of each reported seeker.
+  // context of each reported seeker. Two paths, same shape:
+  //  - Admin (adminId): the full list, as before.
+  //  - Reporter (reporterId): ONLY that reporter's own reports,
+  //    filtered strictly by reporterId. The reporter must exist
+  //    (404 otherwise, as in create()); detail and review stay
+  //    admin-gated. Filing alone never suspends or approves
+  //    anything — the 3-strike path in review() is untouched.
+  //
+  // CAVEAT — id-based identity, NOT authentication: see create().
+  // A caller who knows another provider's row id can list that
+  // provider's reports, exactly as they could file in their name.
   async findAll(query: ListReportsQuery): Promise<ReportListItem[]> {
+    if (query.reporterId) {
+      if (query.adminId) {
+        throw new BadRequestException('Supply exactly one of adminId or reporterId.');
+      }
+      const reporter = await this.prisma.provider.findUnique({
+        where: { id: query.reporterId },
+      });
+      if (!reporter) {
+        throw new NotFoundException(`Provider "${query.reporterId}" was not found.`);
+      }
+      const rows = await this.prisma.userReport.findMany({
+        where: { reporterId: query.reporterId, status: query.status },
+        include: reportDetailInclude,
+        orderBy: { createdAt: 'desc' },
+      });
+      return this.toListItems(rows);
+    }
+    if (!query.adminId) {
+      throw new ForbiddenException('Only admins can access reports.');
+    }
     await this.requireAdmin(query.adminId);
     const rows = await this.prisma.userReport.findMany({
       where: { status: query.status },
       include: reportDetailInclude,
       orderBy: { createdAt: 'desc' },
     });
+    return this.toListItems(rows);
+  }
+
+  // Strike contexts are computed once per reported seeker, for
+  // both list paths alike.
+  private async toListItems(
+    rows: ReportDetailRow[],
+  ): Promise<ReportListItem[]> {
     const contexts = new Map<string, StrikeContext>();
     for (const row of rows) {
       if (!contexts.has(row.reportedUserId)) {

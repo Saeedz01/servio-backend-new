@@ -20,6 +20,7 @@ function makePrismaMock() {
   return {
     user: { findUnique: vi.fn(), update: vi.fn() },
     service: { findUnique: vi.fn() },
+    providerService: { findMany: vi.fn().mockResolvedValue([]) },
     booking: { create: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
     providerTokenWallet: { updateMany: vi.fn() },
     conversation: { create: vi.fn() },
@@ -291,6 +292,121 @@ describe('BookingsService', () => {
     expect(rows[0].service?.providerPhone).toBe(MASKED_PHONE);
   });
 
+  it('create: accepts a secondary category the provider registered, and stores it on the booking', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(seekerUser());
+    prisma.service.findUnique.mockResolvedValue({
+      id: 'service-1',
+      providerId: 'provider-1',
+      status: 'ACTIVE',
+    });
+    prisma.providerService.findMany.mockResolvedValue([
+      { categoryId: 'cat-electrician' },
+      { categoryId: 'cat-plumber' },
+    ]);
+    prisma.booking.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
+      bookingRow({ ...data, categoryId: data.categoryId ?? null }),
+    );
+    const service = new BookingsService(prisma as unknown as PrismaService);
+
+    const created = await service.create({
+      seekerId: 'seeker-1',
+      serviceId: 'service-1',
+      categoryId: 'cat-plumber',
+      address: 'Depalpur',
+      neededAt: new Date(),
+    });
+
+    expect(created.categoryId).toBe('cat-plumber');
+    expect(prisma.booking.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ categoryId: 'cat-plumber' }),
+      }),
+    );
+  });
+
+  it('create: rejects a category the provider has not registered, writing nothing', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(seekerUser());
+    prisma.service.findUnique.mockResolvedValue({
+      id: 'service-1',
+      providerId: 'provider-1',
+      status: 'ACTIVE',
+    });
+    prisma.providerService.findMany.mockResolvedValue([{ categoryId: 'cat-electrician' }]);
+    const service = new BookingsService(prisma as unknown as PrismaService);
+
+    await expect(
+      service.create({
+        seekerId: 'seeker-1',
+        serviceId: 'service-1',
+        categoryId: 'cat-plumber',
+        address: 'Depalpur',
+        neededAt: new Date(),
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(prisma.booking.create).not.toHaveBeenCalled();
+  });
+
+  it('create: without a categoryId, no assignment check runs and no category is stored', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(seekerUser());
+    prisma.service.findUnique.mockResolvedValue({ id: 'service-1', status: 'ACTIVE' });
+    prisma.booking.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
+      bookingRow({ ...data, categoryId: null }),
+    );
+    const service = new BookingsService(prisma as unknown as PrismaService);
+
+    const created = await service.create({
+      seekerId: 'seeker-1',
+      serviceId: 'service-1',
+      address: 'Depalpur',
+      neededAt: new Date(),
+    });
+
+    expect(created.categoryId).toBeNull();
+    expect(prisma.providerService.findMany).not.toHaveBeenCalled();
+    const data = prisma.booking.create.mock.calls[0][0].data as Record<string, unknown>;
+    expect('categoryId' in data).toBe(false);
+  });
+
+  it('findAll: exposes the derived wallet-history inputs — cost 1 once accepted, 0 otherwise', async () => {
+    const prisma = makePrismaMock();
+    const acceptedAt = new Date('2026-12-13T00:00:00.000Z');
+    prisma.booking.findMany.mockResolvedValue([
+      bookingRow({ status: 'ACCEPTED', contactUnlocked: true, createdAt: acceptedAt }),
+      bookingRow({ id: 'booking-2', status: 'PENDING', contactUnlocked: false }),
+    ]);
+    const service = new BookingsService(prisma as unknown as PrismaService);
+
+    const rows = await service.findAll({});
+
+    expect(rows[0].unlockTokenCost).toBe(1);
+    expect(rows[0].contactUnlocked).toBe(true);
+    expect(rows[0].createdAt).toEqual(acceptedAt);
+    expect(rows[1].unlockTokenCost).toBe(0);
+    expect(rows[1].createdAt).toBeInstanceOf(Date);
+  });
+
+  it('accept: the accepted booking carries unlockTokenCost 1, and the charge is still exactly 1', async () => {
+    const prisma = makePrismaMock();
+    prisma.booking.findUnique.mockResolvedValue(bookingRow());
+    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 1 });
+    prisma.booking.update.mockResolvedValue(bookingRow({ status: 'ACCEPTED', contactUnlocked: true }));
+    prisma.conversation.create.mockResolvedValue({ id: 'conversation-1' });
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = new BookingsService(prisma as unknown as PrismaService);
+
+    const accepted = await service.accept('booking-1', { providerId: 'provider-1' });
+
+    expect(accepted.unlockTokenCost).toBe(1);
+    expect(prisma.providerTokenWallet.updateMany).toHaveBeenCalledTimes(1);
+    expect(prisma.providerTokenWallet.updateMany).toHaveBeenCalledWith({
+      where: { providerId: 'provider-1', balance: { gte: 1 } },
+      data: { balance: { decrement: 1 } },
+    });
+  });
+
   it('createBookingSchema: rejects a past neededAt and over-long address/note, with field messages', () => {
     // Real UUIDs: the schema validates id formats, unlike the
     // service-level tests above, which bypass the Zod pipe.
@@ -302,6 +418,15 @@ describe('BookingsService', () => {
       neededAt: new Date(Date.now() + 3600_000).toISOString(),
     };
     expect(createBookingSchema.safeParse(valid).success).toBe(true);
+    expect(
+      createBookingSchema.safeParse({
+        ...valid,
+        categoryId: '33333333-3333-4333-8333-333333333333',
+      }).success,
+    ).toBe(true);
+    expect(createBookingSchema.safeParse({ ...valid, categoryId: 'not-a-uuid' }).success).toBe(
+      false,
+    );
     expect(
       createBookingSchema.safeParse({ ...valid, address: 'x'.repeat(200) }).success,
     ).toBe(true);

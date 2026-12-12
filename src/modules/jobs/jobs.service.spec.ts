@@ -216,6 +216,44 @@ describe('JobsService', () => {
     expect(where.categoryId).toBeUndefined();
   });
 
+  it('findAll: with providerId + AWARDED, an awarded job is visible even when its category is not the provider primary', async () => {
+    const prisma = makePrismaMock();
+    prisma.provider.findUnique.mockResolvedValue({
+      id: 'provider-1',
+      user: { status: 'ACTIVE' },
+    });
+    // The provider's only registered category is Electrician
+    // (cat-1, primary); the awarded job is Plumber (cat-2).
+    // The AWARDED path must not consult the category filter at
+    // all — the ACCEPTED bid is the lookup.
+    prisma.bid.findMany.mockResolvedValue([{ jobId: 'job-1' }]);
+    prisma.job.findMany.mockResolvedValue([
+      jobRow({ status: 'AWARDED', categoryId: 'cat-2' }),
+    ]);
+    const service = new JobsService(prisma as unknown as PrismaService);
+
+    const jobs = await service.findAll({ providerId: 'provider-1', status: 'AWARDED' });
+
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0].categoryId).toBe('cat-2');
+    expect(prisma.bid.findMany).toHaveBeenCalledWith({
+      where: { providerId: 'provider-1', status: 'ACCEPTED' },
+      select: { jobId: true },
+    });
+    expect(prisma.providerService.findMany).not.toHaveBeenCalled();
+    expect(prisma.service.findMany).not.toHaveBeenCalled();
+    const where = prisma.job.findMany.mock.calls[0][0].where as Record<string, unknown>;
+    expect(where.id).toEqual({ in: ['job-1'] });
+    expect(where.categoryId).toBeUndefined();
+
+    // Contrast: the same provider's OPEN feed excludes cat-2.
+    prisma.providerService.findMany.mockResolvedValue([{ categoryId: 'cat-1' }]);
+    prisma.job.findMany.mockResolvedValue([]);
+    await service.findAll({ providerId: 'provider-1' });
+    const openWhere = prisma.job.findMany.mock.calls[1][0].where as Record<string, unknown>;
+    expect(openWhere.categoryId).toEqual({ in: ['cat-1'] });
+  });
+
   it('findAll: with providerId, a SUSPENDED provider gets an empty feed and no job query runs', async () => {
     const prisma = makePrismaMock();
     prisma.provider.findUnique.mockResolvedValue({

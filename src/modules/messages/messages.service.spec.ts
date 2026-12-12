@@ -124,6 +124,46 @@ describe('MessagesService', () => {
     expect(prisma.message.create).not.toHaveBeenCalled();
   });
 
+  it('createMessage: the lock blocks the provider sender too, with the locked reason', async () => {
+    const prisma = makePrismaMock();
+    prisma.conversation.findUnique.mockResolvedValue(
+      conversationRow({
+        booking: { id: 'booking-1', status: 'PENDING', contactUnlocked: false },
+      }),
+    );
+    const service = new MessagesService(prisma as unknown as PrismaService);
+
+    const error = await service
+      .createMessage('conversation-1', { senderId: 'provider-user-1', body: 'Hello' })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ForbiddenException);
+    expect((error as ForbiddenException).message).toContain('locked');
+    expect(prisma.message.create).not.toHaveBeenCalled();
+  });
+
+  it('createMessage: an unlocked booking conversation allows sends from either party', async () => {
+    const prisma = makePrismaMock();
+    const gateway = makeGatewayMock();
+    prisma.conversation.findUnique.mockResolvedValue(
+      conversationRow({
+        booking: { id: 'booking-1', status: 'ACCEPTED', contactUnlocked: true },
+      }),
+    );
+    prisma.message.create.mockResolvedValue(messageRow());
+    const service = new MessagesService(
+      prisma as unknown as PrismaService,
+      gateway as unknown as ServioGateway,
+    );
+
+    const created = await service.createMessage('conversation-1', {
+      senderId: 'seeker-1',
+      body: 'Hello',
+    });
+
+    expect(created.body).toBe('Hello');
+    expect(prisma.message.create).toHaveBeenCalledTimes(1);
+  });
+
   it('createMessage: allows messages in a job conversation, which has no booking to lock it', async () => {
     const prisma = makePrismaMock();
     const gateway = makeGatewayMock();

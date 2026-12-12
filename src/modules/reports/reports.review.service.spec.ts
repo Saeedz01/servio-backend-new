@@ -1,10 +1,12 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
 import { ReportsService } from './reports.service.js';
 import { SuspensionService } from '../users/suspension.service.js';
+import { listReportsSchema } from './dto/list-reports.dto.js';
 import type { PrismaService } from '../../prisma/prisma.service.js';
 
 // A fake PrismaService: every database method is a vi.fn() the test
@@ -139,6 +141,74 @@ describe('ReportsService review', () => {
       include: expect.anything(),
       orderBy: { createdAt: 'desc' },
     });
+  });
+
+  it('findAll: a reporter sees ONLY their own reports, in the same shape as the admin list', async () => {
+    const prisma = makePrismaMock();
+    const OTHER_PROVIDER_ID = '66666666-6666-4666-8666-666666666666';
+    prisma.user.findUnique.mockImplementation(userLookupMock());
+    prisma.provider.findUnique.mockResolvedValue({ id: PROVIDER_ID });
+    prisma.userReport.findMany.mockResolvedValue([
+      detailRow(),
+      detailRow({ id: 'report-2', reporterId: PROVIDER_ID, status: 'APPROVED' }),
+    ]);
+    prisma.userReport.count.mockResolvedValue(0);
+    const service = makeService(prisma);
+
+    const items = await service.findAll({ reporterId: PROVIDER_ID });
+
+    expect(items).toHaveLength(2);
+    expect(items[0].reporter).toEqual({ providerId: PROVIDER_ID, name: 'Rafiq Ahmed' });
+    expect(items[0].strikeContext.approvedStrikes).toBe(0);
+    // The query itself is filtered strictly by the caller's id:
+    // another reporter's rows can never reach this path.
+    expect(prisma.userReport.findMany).toHaveBeenCalledWith({
+      where: { reporterId: PROVIDER_ID, status: undefined },
+      include: expect.anything(),
+      orderBy: { createdAt: 'desc' },
+    });
+
+    // A different reporter gets a different filter, and the admin
+    // check is never consulted on the reporter path.
+    prisma.provider.findUnique.mockResolvedValue({ id: OTHER_PROVIDER_ID });
+    prisma.userReport.findMany.mockResolvedValue([]);
+    await service.findAll({ reporterId: OTHER_PROVIDER_ID, status: 'APPROVED' });
+    expect(prisma.userReport.findMany).toHaveBeenLastCalledWith({
+      where: { reporterId: OTHER_PROVIDER_ID, status: 'APPROVED' },
+      include: expect.anything(),
+      orderBy: { createdAt: 'desc' },
+    });
+  });
+
+  it('findAll: reporter path 404s an unknown reporter and rejects both/neither identity', async () => {
+    const prisma = makePrismaMock();
+    prisma.provider.findUnique.mockResolvedValue(null);
+    const service = makeService(prisma);
+
+    await expect(service.findAll({ reporterId: PROVIDER_ID })).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+    expect(prisma.userReport.findMany).not.toHaveBeenCalled();
+
+    prisma.provider.findUnique.mockResolvedValue({ id: PROVIDER_ID });
+    await expect(
+      service.findAll({ adminId: ADMIN_ID, reporterId: PROVIDER_ID }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.findAll({})).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.userReport.findMany).not.toHaveBeenCalled();
+  });
+
+  it('listReportsSchema: requires exactly one of adminId or reporterId', () => {
+    expect(listReportsSchema.safeParse({ adminId: ADMIN_ID }).success).toBe(true);
+    expect(listReportsSchema.safeParse({ reporterId: PROVIDER_ID }).success).toBe(true);
+    expect(
+      listReportsSchema.safeParse({ reporterId: PROVIDER_ID, status: 'PENDING' }).success,
+    ).toBe(true);
+    expect(listReportsSchema.safeParse({}).success).toBe(false);
+    expect(
+      listReportsSchema.safeParse({ adminId: ADMIN_ID, reporterId: PROVIDER_ID }).success,
+    ).toBe(false);
+    expect(listReportsSchema.safeParse({ reporterId: 'not-a-uuid' }).success).toBe(false);
   });
 
   it('findAll: strike context carries the configured suspension duration', async () => {

@@ -1,0 +1,43 @@
+import { createJobSchema, stripHtmlTags } from './create-job.dto.js';
+import { updateJobSchema } from './update-job.dto.js';
+
+// The DTO boundary is where markup is stripped, so every caller
+// (create and update, through the controller's Zod pipe) stores
+// plain text. No database is touched here.
+const SEEKER_ID = '11111111-1111-4111-8111-111111111111';
+const CATEGORY_ID = '22222222-2222-4222-8222-222222222222';
+
+function validJob(overrides: Record<string, unknown> = {}) {
+  return { seekerId: SEEKER_ID, categoryId: CATEGORY_ID, title: 'Fix the fan', ...overrides };
+}
+
+describe('createJobSchema markup stripping', () => {
+  it('stores "<b>bold</b>" as plain "bold" in the title', () => {
+    const parsed = createJobSchema.parse(validJob({ title: '<b>bold</b>' }));
+    expect(parsed.title).toBe('bold');
+  });
+
+  it('strips tags from the description but keeps the text content', () => {
+    const parsed = createJobSchema.parse(
+      validJob({ description: 'Please <b>fix</b> the <i>fan</i> today.' }),
+    );
+    expect(parsed.description).toBe('Please fix the fan today.');
+  });
+
+  it('rejects a title made only of tags instead of storing it blank', () => {
+    expect(createJobSchema.safeParse(validJob({ title: '<b></b>' })).success).toBe(false);
+    expect(createJobSchema.safeParse(validJob({ title: '   <br/>  ' })).success).toBe(false);
+  });
+
+  it('leaves plain text without tags untouched', () => {
+    const parsed = createJobSchema.parse(validJob({ title: 'Fix the fan, urgently' }));
+    expect(parsed.title).toBe('Fix the fan, urgently');
+    expect(stripHtmlTags('a < b')).toBe('a < b');
+  });
+
+  it('strips tags on update too, through the derived update schema', () => {
+    const parsed = updateJobSchema.parse({ title: '<b>bold</b>', description: '<p>New text</p>' });
+    expect(parsed.title).toBe('bold');
+    expect(parsed.description).toBe('New text');
+  });
+});

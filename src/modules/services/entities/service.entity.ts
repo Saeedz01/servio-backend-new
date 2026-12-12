@@ -11,6 +11,18 @@ export interface ServiceProviderSummary {
   profilePic?: string | null;
 }
 
+// One category assignment from the provider's provider_services
+// profile rows: every category the provider registered (primary
+// plus secondaries), with its subcategories. This is the shape
+// GET /services exposes so discovery can count and offer
+// secondary categories without a second request; the single
+// bookable service row itself stays the primary category only.
+export interface ServiceCategoryAssignment {
+  categoryId: string;
+  isPrimary: boolean;
+  subcategoryIds: string[];
+}
+
 // What the API returns for a service: the database row, with the
 // availability JSON kept as-is. providerServiceId is the
 // provider_services row the service is linked to, or null when
@@ -38,6 +50,11 @@ export interface ServiceEntity {
   createdAt: Date;
   updatedAt: Date;
   provider?: ServiceProviderSummary;
+  // The provider's category assignments from provider_services
+  // (primary + secondaries). Present only on list/detail reads,
+  // which load the assignments; absent on create/update/remove,
+  // which return the row alone.
+  categories?: ServiceCategoryAssignment[];
 }
 
 type ServiceWithOptionalProvider = Service & {
@@ -49,8 +66,13 @@ type ServiceWithOptionalProvider = Service & {
   };
 };
 
-// Converts a database row into the shape the API returns.
-export function toServiceEntity(service: ServiceWithOptionalProvider): ServiceEntity {
+// Converts a database row into the shape the API returns. When
+// the caller's assignments are supplied, they are attached as
+// `categories`; otherwise the field is left absent.
+export function toServiceEntity(
+  service: ServiceWithOptionalProvider,
+  categories?: ServiceCategoryAssignment[],
+): ServiceEntity {
   const entity: ServiceEntity = {
     id: service.id,
     providerId: service.providerId,
@@ -83,6 +105,9 @@ export function toServiceEntity(service: ServiceWithOptionalProvider): ServiceEn
       status: service.provider.user.status,
       profilePic: service.provider.profilePic,
     };
+  }
+  if (categories !== undefined) {
+    entity.categories = categories;
   }
   return entity;
 }
