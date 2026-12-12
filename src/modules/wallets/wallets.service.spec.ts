@@ -98,4 +98,20 @@ describe('WalletsService', () => {
       data: { balance: 35 },
     });
   });
+
+  it('spend: with no amount, deducts exactly 1 coin, the unlock cost', async () => {
+    const prisma = makePrismaMock();
+    prisma.provider.findUnique.mockResolvedValue(provider);
+    prisma.providerTokenWallet.findUnique.mockResolvedValue(walletRow({ balance: 40 }));
+    prisma.providerTokenWallet.update.mockResolvedValue(walletRow({ balance: 39 }));
+    const service = new WalletsService(prisma as unknown as PrismaService);
+
+    const next = await service.spend('provider-1');
+
+    expect(next.balance).toBe(39);
+    expect(prisma.providerTokenWallet.update).toHaveBeenCalledWith({
+      where: { id: 'wallet-1' },
+      data: { balance: 39 },
+    });
+  });
 });

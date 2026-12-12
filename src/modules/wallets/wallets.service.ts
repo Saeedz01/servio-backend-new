@@ -71,8 +71,8 @@ export class WalletsService {
     return rows.map(toProviderTokenWalletEntity);
   }
 
-  /** Deduct coins for a contact reveal (default 5). Applies monthly refill first. */
-  async spend(providerId: string, amount = 5): Promise<ProviderTokenWalletEntity> {
+  /** Deduct coins for a contact reveal (default 1, the unlock cost). Applies monthly refill first. */
+  async spend(providerId: string, amount = 1): Promise<ProviderTokenWalletEntity> {
     if (!Number.isInteger(amount) || amount < 1) {
       throw new BadRequestException('Spend amount must be a positive integer.');
     }

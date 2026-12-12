@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { WalletsService } from './wallets.service.js';
 
 const spendSchema = z.object({
-  amount: z.number().int().positive().default(5),
+  amount: z.number().int().positive().default(1),
 });
 
 @Controller('provider-token-wallets')
@@ -20,13 +20,13 @@ export class WalletsController {
     return this.walletsService.getOrEnsureForProvider(providerId);
   }
 
-  /** Deduct coins (contact reveal). Body: { amount?: number } default 5. */
+  /** Deduct coins (contact reveal). Body: { amount?: number } default 1, the unlock cost. */
   @Post('provider/:providerId/spend')
   spend(
     @Param('providerId') providerId: string,
     @Body({ schema: spendSchema }) body: z.infer<typeof spendSchema>,
   ) {
-    return this.walletsService.spend(providerId, body.amount ?? 5);
+    return this.walletsService.spend(providerId, body.amount ?? 1);
   }
 
   /** Manual / scheduled monthly refill: set every provider wallet to 40 coins. */

@@ -122,12 +122,16 @@ export class ReportsService {
   // List, newest first, with reporter / reported summaries,
   // booking details for SERVICE_REQUEST reports, and the strike
   // context of each reported seeker. Two paths, same shape:
-  //  - Admin (adminId): the full list, as before.
+  //  - Admin (adminId): the full list, as before, with the
+  //    reported seeker's real phone.
   //  - Reporter (reporterId): ONLY that reporter's own reports,
-  //    filtered strictly by reporterId. The reporter must exist
-  //    (404 otherwise, as in create()); detail and review stay
-  //    admin-gated. Filing alone never suspends or approves
-  //    anything — the 3-strike path in review() is untouched.
+  //    filtered strictly by reporterId, with the reported
+  //    seeker's phone masked — a report must not hand the
+  //    seeker's number to the reporter outside the unlock.
+  //    The reporter must exist (404 otherwise, as in create());
+  //    detail and review stay admin-gated. Filing alone never
+  //    suspends or approves anything — the 3-strike path in
+  //    review() is untouched.
   //
   // CAVEAT — id-based identity, NOT authentication: see create().
   // A caller who knows another provider's row id can list that
@@ -148,7 +152,7 @@ export class ReportsService {
         include: reportDetailInclude,
         orderBy: { createdAt: 'desc' },
       });
-      return this.toListItems(rows);
+      return this.toListItems(rows, true);
     }
     if (!query.adminId) {
       throw new ForbiddenException('Only admins can access reports.');
@@ -159,13 +163,15 @@ export class ReportsService {
       include: reportDetailInclude,
       orderBy: { createdAt: 'desc' },
     });
-    return this.toListItems(rows);
+    return this.toListItems(rows, false);
   }
 
   // Strike contexts are computed once per reported seeker, for
-  // both list paths alike.
+  // both list paths alike. maskReportedUserPhone is true only
+  // on the reporter path (see findAll).
   private async toListItems(
     rows: ReportDetailRow[],
+    maskReportedUserPhone: boolean,
   ): Promise<ReportListItem[]> {
     const contexts = new Map<string, StrikeContext>();
     for (const row of rows) {
@@ -173,7 +179,9 @@ export class ReportsService {
         contexts.set(row.reportedUserId, await this.strikeContext(row.reportedUserId));
       }
     }
-    return rows.map((row) => toReportListItem(row, contexts.get(row.reportedUserId) as StrikeContext));
+    return rows.map((row) =>
+      toReportListItem(row, contexts.get(row.reportedUserId) as StrikeContext, maskReportedUserPhone),
+    );
   }
 
   // One report for an admin, with the reported seeker's other

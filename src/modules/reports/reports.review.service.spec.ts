@@ -160,6 +160,10 @@ describe('ReportsService review', () => {
     expect(items).toHaveLength(2);
     expect(items[0].reporter).toEqual({ providerId: PROVIDER_ID, name: 'Rafiq Ahmed' });
     expect(items[0].strikeContext.approvedStrikes).toBe(0);
+    // Same keys as the admin list, but the reported seeker's
+    // phone is masked: a report must not reveal it outside the
+    // unlock. (The admin test above asserts the real number.)
+    expect(items[0].reportedUser.phone).toBe('masked');
     // The query itself is filtered strictly by the caller's id:
     // another reporter's rows can never reach this path.
     expect(prisma.userReport.findMany).toHaveBeenCalledWith({

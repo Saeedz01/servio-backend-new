@@ -27,7 +27,7 @@ import {
 // number (see reveal()). Charged once per seeker–provider pair,
 // atomically, inside the reveal transaction — never with a
 // read-then-update, and never through WalletsService.spend, whose
-// default charge is 5 coins and whose balance check is not atomic.
+// balance check is not atomic.
 const REVEAL_TOKEN_COST = 1;
 
 // Most providers whose number is revealed for one job (the demo
@@ -388,7 +388,7 @@ export class JobsService {
   // Charging rules, reconciled with the existing code (see the
   // constants above and the ContactReveal schema comment):
   //  - Price is 1 token, like a booking accept — NOT the demo
-  //    store / WalletsService.spend default of 5 coins. The
+  //    store / WalletsService.spend path. The
   //    pinned contract for this endpoint fixes 1 token.
   //  - No double charge while visibility lasts: the pair (seeker,
   //    provider) is charged once per visibility window, however

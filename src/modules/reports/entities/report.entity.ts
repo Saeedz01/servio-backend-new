@@ -7,6 +7,13 @@ import {
   type UserReport,
 } from '@prisma/client';
 
+// The value a reported seeker's phone takes on the reporter list
+// path: reporters never learn the seeker's number from a report
+// (phones stay behind the 1-token unlock / reveal). The admin
+// list and detail keep the real number. Same sentinel as the
+// bookings and jobs mappers.
+export const MASKED_PHONE = 'masked';
+
 // What the API returns for a report: the database row, with the
 // Prisma enum values as plain strings. No internal fields exist
 // beyond these; lastStrikeResetAt is a User field and is never
@@ -114,7 +121,11 @@ export function toReportEntity(report: UserReport): ReportEntity {
   };
 }
 
-export function toReportListItem(row: ReportDetailRow, strikeContext: StrikeContext): ReportListItem {
+export function toReportListItem(
+  row: ReportDetailRow,
+  strikeContext: StrikeContext,
+  maskReportedUserPhone = false,
+): ReportListItem {
   const booking = row.serviceRequest
     ? {
         id: row.serviceRequest.id,
@@ -131,7 +142,7 @@ export function toReportListItem(row: ReportDetailRow, strikeContext: StrikeCont
     reportedUser: {
       id: row.reportedUser.id,
       name: row.reportedUser.name,
-      phone: row.reportedUser.phone,
+      phone: maskReportedUserPhone ? MASKED_PHONE : row.reportedUser.phone,
       role: row.reportedUser.role.role,
     },
     booking,
