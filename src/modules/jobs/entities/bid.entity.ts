@@ -1,11 +1,38 @@
-import type { Bid, BidStatus } from '@prisma/client';
+import type { Bid, BidStatus, PriceUnit } from '@prisma/client';
+
+/** One category assignment on the bidding provider (profile row). */
+export interface BidProviderCategory {
+  categoryId: string;
+  categoryName: string;
+  isPrimary: boolean;
+  experience: number;
+  subcategoryIds: string[];
+  subcategoryNames: string[];
+}
+
+/** Provider summary on a bid — enough for the seeker bid-details card. */
+export interface BidProviderSummary {
+  id: string;
+  userId: string;
+  name: string;
+  profilePic: string | null;
+  about: string;
+  priceMin: number;
+  priceMax: number;
+  priceUnit: PriceUnit;
+  /** Experience years from the primary category assignment (0 if none). */
+  experience: number;
+  serviceAreaId: string | null;
+  serviceAreaName: string | null;
+  categories: BidProviderCategory[];
+}
 
 // What the API returns for a bid: the database row, plus the provider
-// who made it (name and profile picture only).
+// who made it (listing + category profile for the seeker details view).
 export interface BidEntity {
   id: string;
   providerId: string;
-  provider: { id: string; name: string; profilePic: string | null };
+  provider: BidProviderSummary;
   jobId: string;
   price: number;
   note: string;
@@ -16,19 +43,63 @@ export interface BidEntity {
 }
 
 type BidRow = Bid & {
-  provider: { id: string; profilePic: string | null; user: { name: string } };
+  provider: {
+    id: string;
+    userId: string;
+    profilePic: string | null;
+    about: string;
+    priceMin: number;
+    priceMax: number;
+    priceUnit: PriceUnit;
+    serviceAreaId: string | null;
+    user: { name: string };
+    serviceArea: { id: string; name: string } | null;
+    providerServices: {
+      categoryId: string;
+      isPrimary: boolean;
+      experience: number;
+      subcategoryIds: string[];
+      category: { id: string; name: string };
+    }[];
+  };
 };
 
-// Converts a database row (with its provider and the provider's user
-// loaded) into the shape the API returns.
-export function toBidEntity(bid: BidRow): BidEntity {
+// Converts a database row (with its provider listing + profile rows
+// and resolved subcategory names) into the shape the API returns.
+export function toBidEntity(
+  bid: BidRow,
+  subcategoryNamesById: Map<string, string> = new Map(),
+): BidEntity {
+  const categories: BidProviderCategory[] = [...bid.provider.providerServices]
+    .sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary))
+    .map((row) => ({
+      categoryId: row.categoryId,
+      categoryName: row.category.name,
+      isPrimary: row.isPrimary,
+      experience: row.experience ?? 0,
+      subcategoryIds: [...row.subcategoryIds],
+      subcategoryNames: row.subcategoryIds.flatMap((id) => {
+        const name = subcategoryNamesById.get(id);
+        return name ? [name] : [];
+      }),
+    }));
+  const primary = categories.find((c) => c.isPrimary) ?? categories[0];
   return {
     id: bid.id,
     providerId: bid.providerId,
     provider: {
       id: bid.provider.id,
+      userId: bid.provider.userId,
       name: bid.provider.user.name,
       profilePic: bid.provider.profilePic,
+      about: bid.provider.about ?? '',
+      priceMin: bid.provider.priceMin ?? 0,
+      priceMax: bid.provider.priceMax ?? 0,
+      priceUnit: bid.provider.priceUnit ?? 'PER_VISIT',
+      experience: primary?.experience ?? 0,
+      serviceAreaId: bid.provider.serviceAreaId,
+      serviceAreaName: bid.provider.serviceArea?.name ?? null,
+      categories,
     },
     jobId: bid.jobId,
     price: bid.price,

@@ -13,6 +13,7 @@ function makePrismaMock() {
   return {
     user: { findUnique: vi.fn().mockResolvedValue(seekerUser('seeker')), update: vi.fn() },
     provider: { findUnique: vi.fn() },
+    providerService: { findMany: vi.fn().mockResolvedValue([]) },
     service: { findMany: vi.fn() },
     serviceCategory: { findUnique: vi.fn() },
     job: {
@@ -22,7 +23,7 @@ function makePrismaMock() {
       update: vi.fn(),
       delete: vi.fn(),
     },
-    bid: { findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
+    bid: { findUnique: vi.fn(), findMany: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
     contactReveal: { findUnique: vi.fn(), count: vi.fn(), create: vi.fn(), update: vi.fn() },
     conversation: { findUnique: vi.fn(), create: vi.fn() },
     providerTokenWallet: { findUnique: vi.fn(), updateMany: vi.fn() },
@@ -164,7 +165,10 @@ describe('JobsService', () => {
       id: 'provider-1',
       user: { status: 'ACTIVE' },
     });
-    prisma.service.findMany.mockResolvedValue([{ categoryId: 'cat-1' }]);
+    prisma.providerService.findMany.mockResolvedValue([
+      { categoryId: 'cat-1' },
+      { categoryId: 'cat-3' },
+    ]);
     prisma.job.findMany.mockResolvedValue([jobRow()]);
     const service = new JobsService(prisma as unknown as PrismaService);
 
@@ -172,7 +176,8 @@ describe('JobsService', () => {
 
     expect(jobs).toHaveLength(1);
     const where = prisma.job.findMany.mock.calls[0][0].where as Record<string, unknown>;
-    expect(where.categoryId).toEqual({ in: ['cat-1'] });
+    expect(where.categoryId).toEqual({ in: ['cat-1', 'cat-3'] });
+    expect(prisma.service.findMany).not.toHaveBeenCalled();
   });
 
   it('findAll: with providerId, returns nothing when the provider has no services', async () => {
@@ -181,6 +186,7 @@ describe('JobsService', () => {
       id: 'provider-1',
       user: { status: 'ACTIVE' },
     });
+    prisma.providerService.findMany.mockResolvedValue([]);
     prisma.service.findMany.mockResolvedValue([]);
     const service = new JobsService(prisma as unknown as PrismaService);
 
@@ -190,13 +196,33 @@ describe('JobsService', () => {
     expect(prisma.job.findMany).not.toHaveBeenCalled();
   });
 
+  it('findAll: with providerId + AWARDED, returns jobs won via ACCEPTED bids (no category filter)', async () => {
+    const prisma = makePrismaMock();
+    prisma.provider.findUnique.mockResolvedValue({
+      id: 'provider-1',
+      user: { status: 'ACTIVE' },
+    });
+    prisma.bid.findMany.mockResolvedValue([{ jobId: 'job-1' }, { jobId: 'job-9' }]);
+    prisma.job.findMany.mockResolvedValue([jobRow({ status: 'AWARDED' })]);
+    const service = new JobsService(prisma as unknown as PrismaService);
+
+    const jobs = await service.findAll({ providerId: 'provider-1', status: 'AWARDED' });
+
+    expect(jobs).toHaveLength(1);
+    expect(prisma.providerService.findMany).not.toHaveBeenCalled();
+    const where = prisma.job.findMany.mock.calls[0][0].where as Record<string, unknown>;
+    expect(where.id).toEqual({ in: ['job-1', 'job-9'] });
+    expect(where.status).toBe('AWARDED');
+    expect(where.categoryId).toBeUndefined();
+  });
+
   it('findAll: with providerId, a SUSPENDED provider gets an empty feed and no job query runs', async () => {
     const prisma = makePrismaMock();
     prisma.provider.findUnique.mockResolvedValue({
       id: 'provider-1',
       user: { status: 'SUSPENDED' },
     });
-    prisma.service.findMany.mockResolvedValue([{ categoryId: 'cat-1' }]);
+    prisma.providerService.findMany.mockResolvedValue([{ categoryId: 'cat-1' }]);
     const service = new JobsService(prisma as unknown as PrismaService);
 
     // The other filters are irrelevant once the provider is
@@ -209,6 +235,7 @@ describe('JobsService', () => {
     });
 
     expect(jobs).toEqual([]);
+    expect(prisma.providerService.findMany).not.toHaveBeenCalled();
     expect(prisma.service.findMany).not.toHaveBeenCalled();
     expect(prisma.job.findMany).not.toHaveBeenCalled();
   });
@@ -226,7 +253,7 @@ describe('JobsService', () => {
       id: 'provider-1',
       user: { status: 'ACTIVE' },
     });
-    prisma.service.findMany.mockResolvedValue([{ categoryId: 'cat-1' }]);
+    prisma.providerService.findMany.mockResolvedValue([{ categoryId: 'cat-1' }]);
     const jobs = await service.findAll({ providerId: 'provider-1', categoryId: 'cat-2' });
     expect(jobs).toEqual([]);
   });

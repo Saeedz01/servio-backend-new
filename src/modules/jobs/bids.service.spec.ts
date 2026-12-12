@@ -9,6 +9,7 @@ function makePrismaMock() {
   return {
     provider: { findUnique: vi.fn() },
     job: { findUnique: vi.fn() },
+    serviceSubcategory: { findMany: vi.fn().mockResolvedValue([]) },
     bid: {
       create: vi.fn(),
       findMany: vi.fn(),
@@ -32,8 +33,24 @@ function bidRow(overrides: Record<string, unknown> = {}) {
     updatedAt: new Date(),
     provider: {
       id: 'provider-1',
+      userId: 'user-provider-1',
       profilePic: '',
+      about: 'Fan wiring',
+      priceMin: 1500,
+      priceMax: 3000,
+      priceUnit: 'PER_VISIT',
+      serviceAreaId: 'area-1',
       user: { name: 'Rafiq Ahmed' },
+      serviceArea: { id: 'area-1', name: 'Basirpur' },
+      providerServices: [
+        {
+          categoryId: 'cat-1',
+          isPrimary: true,
+          experience: 5,
+          subcategoryIds: [],
+          category: { id: 'cat-1', name: 'Electrician' },
+        },
+      ],
     },
     ...overrides,
   };

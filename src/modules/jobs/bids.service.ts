@@ -6,10 +6,20 @@ import type { UpdateBidDto } from './dto/update-bid.dto.js';
 import type { ListBidsQuery } from './dto/list-bids.dto.js';
 import { toBidEntity, type BidEntity } from './entities/bid.entity.js';
 
-// Always load the provider together with a bid, plus the provider's
-// user, so the response can show who made the bid.
+// Load listing + category profile with each bid so the seeker
+// bid-details card can show real experience, rates, area and every
+// registered category — not just the provider name/photo.
 const bidInclude = {
-  provider: { include: { user: { select: { name: true } } } },
+  provider: {
+    include: {
+      user: { select: { name: true } },
+      serviceArea: { select: { id: true, name: true } },
+      providerServices: {
+        include: { category: { select: { id: true, name: true } } },
+        orderBy: { isPrimary: 'desc' as const },
+      },
+    },
+  },
 } as const;
 
 @Injectable()
@@ -49,7 +59,7 @@ export class BidsService {
       },
       include: bidInclude,
     });
-    const entity = toBidEntity(bid);
+    const entity = await this.toEntity(bid);
     this.gateway?.emitBidPlaced(job.seekerId, entity);
     return entity;
   }
@@ -70,7 +80,7 @@ export class BidsService {
       include: bidInclude,
       orderBy: { createdAt: 'desc' },
     });
-    return bids.map(toBidEntity);
+    return this.toEntities(bids);
   }
 
   async findOne(id: string): Promise<BidEntity> {
@@ -78,7 +88,7 @@ export class BidsService {
     if (!bid) {
       throw new NotFoundException(`Bid "${id}" was not found.`);
     }
-    return toBidEntity(bid);
+    return this.toEntity(bid);
   }
 
   // Edit a bid while it is still pending. After the database write
@@ -97,7 +107,7 @@ export class BidsService {
       data: { ...dto },
       include: bidInclude,
     });
-    const entity = toBidEntity(bid);
+    const entity = await this.toEntity(bid);
     const job = await this.prisma.job.findUnique({ where: { id: entity.jobId } });
     if (job) {
       this.gateway?.emitBidUpdated(job.seekerId, { ...entity, bidId: entity.id });
@@ -115,7 +125,7 @@ export class BidsService {
       data: { status: 'WITHDRAWN' },
       include: bidInclude,
     });
-    return toBidEntity(bid);
+    return this.toEntity(bid);
   }
 
   async remove(id: string): Promise<BidEntity> {
@@ -125,5 +135,33 @@ export class BidsService {
     }
     await this.prisma.bid.delete({ where: { id } });
     return bid;
+  }
+
+  private async toEntity(
+    bid: Parameters<typeof toBidEntity>[0],
+  ): Promise<BidEntity> {
+    const [entity] = await this.toEntities([bid]);
+    return entity;
+  }
+
+  private async toEntities(
+    bids: Parameters<typeof toBidEntity>[0][],
+  ): Promise<BidEntity[]> {
+    const subcategoryIds = [
+      ...new Set(
+        bids.flatMap((bid) =>
+          bid.provider.providerServices.flatMap((row) => row.subcategoryIds),
+        ),
+      ),
+    ];
+    const namesById = new Map<string, string>();
+    if (subcategoryIds.length > 0) {
+      const rows = await this.prisma.serviceSubcategory.findMany({
+        where: { id: { in: subcategoryIds } },
+        select: { id: true, name: true },
+      });
+      for (const row of rows) namesById.set(row.id, row.name);
+    }
+    return bids.map((bid) => toBidEntity(bid, namesById));
   }
 }

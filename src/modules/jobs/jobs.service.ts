@@ -124,15 +124,13 @@ export class JobsService {
 
   async findAll(query: ListJobsQuery): Promise<JobEntity[]> {
     // The relevance filter: a provider only sees jobs in categories
-    // they offer services in. A provider with no services sees none.
-    // A suspended provider sees none either: their user status is
-    // not ACTIVE, so they are treated as having no relevant
-    // categories and the feed is empty, without touching the
-    // seekerId / categoryId / status / q behaviour. No service
-    // status filter is added here on purpose: DRAFT and INACTIVE
-    // services still counting toward relevance is pre-existing
-    // behaviour, left as it is.
+    // from their provider_services profile (all registered categories,
+    // not only the single bookable services row). A provider with no
+    // profile rows falls back to services for legacy accounts. A
+    // suspended provider sees none. Awarded jobs this provider won
+    // skip category relevance — they are looked up via ACCEPTED bids.
     let categoryFilter: string | { in: string[] } | undefined = query.categoryId;
+    let awardedJobIds: string[] | undefined;
     if (query.providerId) {
       const provider = await this.prisma.provider.findUnique({
         where: { id: query.providerId },
@@ -144,18 +142,36 @@ export class JobsService {
       if (provider.user.status !== 'ACTIVE') {
         return [];
       }
-      const services = await this.prisma.service.findMany({
-        where: { providerId: query.providerId },
-        select: { categoryId: true },
-      });
-      const offered = [...new Set(services.map((s) => s.categoryId))];
-      if (offered.length === 0) {
-        return [];
+      if (query.status === 'AWARDED') {
+        const accepted = await this.prisma.bid.findMany({
+          where: { providerId: query.providerId, status: 'ACCEPTED' },
+          select: { jobId: true },
+        });
+        awardedJobIds = [...new Set(accepted.map((b) => b.jobId))];
+        if (awardedJobIds.length === 0) {
+          return [];
+        }
+      } else {
+        const profileRows = await this.prisma.providerService.findMany({
+          where: { providerId: query.providerId },
+          select: { categoryId: true },
+        });
+        let offered = [...new Set(profileRows.map((row) => row.categoryId))];
+        if (offered.length === 0) {
+          const services = await this.prisma.service.findMany({
+            where: { providerId: query.providerId },
+            select: { categoryId: true },
+          });
+          offered = [...new Set(services.map((s) => s.categoryId))];
+        }
+        if (offered.length === 0) {
+          return [];
+        }
+        if (query.categoryId && !offered.includes(query.categoryId)) {
+          return [];
+        }
+        categoryFilter = { in: offered };
       }
-      if (query.categoryId && !offered.includes(query.categoryId)) {
-        return [];
-      }
-      categoryFilter = { in: offered };
     }
     // Free-text search: a case-insensitive substring of the title
     // or the description. A blank q is no filter at all. It composes
@@ -163,8 +179,9 @@ export class JobsService {
     const q = query.q?.trim();
     const jobs = await this.prisma.job.findMany({
       where: {
+        ...(awardedJobIds ? { id: { in: awardedJobIds } } : {}),
         seekerId: query.seekerId,
-        categoryId: categoryFilter,
+        ...(awardedJobIds ? {} : { categoryId: categoryFilter }),
         status: query.status,
         ...(q
           ? {
