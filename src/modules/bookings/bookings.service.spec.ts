@@ -535,4 +535,164 @@ describe('BookingsService', () => {
     );
     expect(locked.seeker?.phone).toBe(MASKED_PHONE);
   });
+
+  it('create: the service row own category qualifies with no assignments (legacy provider)', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(seekerUser());
+    prisma.service.findUnique.mockResolvedValue({
+      id: 'service-1',
+      providerId: 'provider-1',
+      categoryId: 'cat-electrician',
+      status: 'ACTIVE',
+      provider: { user: { status: 'ACTIVE' } },
+    });
+    prisma.providerService.findMany.mockResolvedValue([]);
+    prisma.booking.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
+      bookingRow({ ...data, categoryId: data.categoryId ?? null }),
+    );
+    const service = new BookingsService(prisma as unknown as PrismaService);
+
+    const created = await service.create({
+      seekerId: 'seeker-1',
+      serviceId: 'service-1',
+      categoryId: 'cat-electrician',
+      address: 'Depalpur',
+      neededAt: new Date(),
+    });
+
+    expect(created.categoryId).toBe('cat-electrician');
+    expect(prisma.booking.create).toHaveBeenCalled();
+  });
+
+  it('create: an unavailable (manually suspended) provider cannot be booked directly', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(seekerUser());
+    prisma.service.findUnique.mockResolvedValue({
+      id: 'service-1',
+      providerId: 'provider-1',
+      categoryId: 'cat-electrician',
+      status: 'ACTIVE',
+      provider: { user: { status: 'SUSPENDED' } },
+    });
+    const service = new BookingsService(prisma as unknown as PrismaService);
+
+    await expect(
+      service.create({
+        seekerId: 'seeker-1',
+        serviceId: 'service-1',
+        address: 'Depalpur',
+        neededAt: new Date(),
+      }),
+    ).rejects.toThrow('not currently available');
+    expect(prisma.booking.create).not.toHaveBeenCalled();
+  });
+
+  it('create: omitted lat/lng store as 0,0 (missing); given coordinates store as sent', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(seekerUser());
+    prisma.service.findUnique.mockResolvedValue({ id: 'service-1', status: 'ACTIVE' });
+    prisma.booking.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
+      bookingRow({ ...data, categoryId: null }),
+    );
+    const service = new BookingsService(prisma as unknown as PrismaService);
+
+    const noLocation = await service.create({
+      seekerId: 'seeker-1',
+      serviceId: 'service-1',
+      address: 'Depalpur',
+      neededAt: new Date(),
+    });
+    expect(noLocation.lat).toBe(0);
+    expect(noLocation.lng).toBe(0);
+
+    const withLocation = await service.create({
+      seekerId: 'seeker-1',
+      serviceId: 'service-1',
+      address: 'Depalpur',
+      lat: 30.66,
+      lng: 73.65,
+      neededAt: new Date(),
+    });
+    expect(withLocation.lat).toBe(30.66);
+    expect(withLocation.lng).toBe(73.65);
+  });
+
+  it('findAll: zero bookings is a successful empty list, not an error', async () => {
+    const prisma = makePrismaMock();
+    prisma.booking.findMany.mockResolvedValue([]);
+    const service = new BookingsService(prisma as unknown as PrismaService);
+
+    await expect(service.findAll({ providerId: 'provider-1' })).resolves.toEqual([]);
+    await expect(service.findAll({ seekerId: 'seeker-1' })).resolves.toEqual([]);
+  });
+
+  it('booking entity: exposes booking, service and provider coordinates for distance/map', () => {
+    const entity = toBookingEntity(
+      bookingRow({
+        service: {
+          id: 'service-1',
+          providerId: 'provider-1',
+          title: 'Fan work',
+          description: '',
+          priceAmount: 1500,
+          visitCharges: 200,
+          categoryId: 'cat-1',
+          lat: 30.7,
+          lng: 73.7,
+          provider: {
+            id: 'provider-1',
+            userId: 'provider-user-1',
+            lat: 30.71,
+            lng: 73.71,
+            user: { id: 'provider-user-1', name: 'Rafiq Ahmed', phone: '0300-2222222' },
+          },
+        },
+      }) as never,
+    );
+    expect(entity.lat).toBe(30.66);
+    expect(entity.lng).toBe(73.65);
+    expect(entity.service?.lat).toBe(30.7);
+    expect(entity.service?.providerLat).toBe(30.71);
+    expect(entity.service?.providerLng).toBe(73.71);
+  });
+
+  it('createBookingSchema: impossible and malformed neededAt are rejected, never shifted', () => {
+    const valid = {
+      seekerId: '11111111-1111-4111-8111-111111111111',
+      serviceId: '22222222-2222-4222-8222-222222222222',
+      address: 'Depalpur',
+    };
+    for (const neededAt of [
+      '2026-11-31T10:00:00.000Z',
+      '11/31/2026',
+      'garbage',
+      null,
+      0,
+    ]) {
+      const result = createBookingSchema.safeParse({ ...valid, neededAt });
+      expect(result.success, String(neededAt)).toBe(false);
+    }
+    const impossible = createBookingSchema.safeParse({
+      ...valid,
+      neededAt: '2999-11-31T10:00:00.000Z',
+    });
+    if (!impossible.success) {
+      expect(impossible.error.issues.map((issue) => issue.message)).toContain(
+        'neededAt must be a valid date and time.',
+      );
+    }
+    // Out-of-range coordinates are a validation error, not stored.
+    const future = new Date(Date.now() + 3600_000).toISOString();
+    expect(
+      createBookingSchema.safeParse({ ...valid, neededAt: future, lat: 999 }).success,
+    ).toBe(false);
+    expect(
+      createBookingSchema.safeParse({ ...valid, neededAt: future, lng: -999 }).success,
+    ).toBe(false);
+    // Missing location is allowed: address is the required field.
+    expect(createBookingSchema.safeParse({ ...valid, neededAt: future }).success).toBe(
+      true,
+    );
+  });
+
 });

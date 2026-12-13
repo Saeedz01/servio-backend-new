@@ -1,4 +1,4 @@
-import { ServioGateway } from './servio.gateway.js';
+import { SERVIO_GATEWAY_OPTIONS, ServioGateway } from './servio.gateway.js';
 
 // A fake socket.io server: records every emit so the test can check
 // the event name, the room, and the payload. No real socket is used.
@@ -20,6 +20,22 @@ function makeClient(query: Record<string, unknown>, auth?: Record<string, unknow
 }
 
 describe('ServioGateway', () => {
+  it('options: polling transport is allowed alongside websocket, CORS is not localhost-only', () => {
+    // Polling is socket.io's fallback: without it, a host that
+    // cannot hold a websocket gets no realtime at all.
+    expect(SERVIO_GATEWAY_OPTIONS.transports).toEqual(['polling', 'websocket']);
+    const origin = SERVIO_GATEWAY_OPTIONS.cors.origin;
+    const verdict = (value: string) => {
+      let allowed: boolean | undefined;
+      origin(value, (_error, allow) => {
+        allowed = allow;
+      });
+      return allowed;
+    };
+    expect(verdict('https://servio-frontend-new.vercel.app')).toBe(true);
+    expect(verdict('https://evil.example.com')).toBe(false);
+  });
+
   it('handleConnection: joins the user room from the handshake query', () => {
     const gateway = new ServioGateway();
     const client = makeClient({ userId: 'user-1' });

@@ -41,3 +41,29 @@ describe('createJobSchema markup stripping', () => {
     expect(parsed.description).toBe('New text');
   });
 });
+
+describe('createJobSchema requestedAt and coordinates', () => {
+  it('rejects an impossible requestedAt instead of rolling it forward', () => {
+    expect(
+      createJobSchema.safeParse(validJob({ requestedAt: '2026-11-31T10:00:00.000Z' }))
+        .success,
+    ).toBe(false);
+    expect(createJobSchema.safeParse(validJob({ requestedAt: 'garbage' })).success).toBe(
+      false,
+    );
+  });
+
+  it('accepts a valid requestedAt, including right now (no future rule for jobs)', () => {
+    const now = new Date();
+    const parsed = createJobSchema.parse(validJob({ requestedAt: now.toISOString() }));
+    expect(parsed.requestedAt?.getTime()).toBe(now.getTime());
+  });
+
+  it('range-checks latitude/longitude', () => {
+    expect(createJobSchema.safeParse(validJob({ latitude: 999 })).success).toBe(false);
+    expect(createJobSchema.safeParse(validJob({ longitude: -999 })).success).toBe(false);
+    expect(
+      createJobSchema.safeParse(validJob({ latitude: 30.66, longitude: 73.65 })).success,
+    ).toBe(true);
+  });
+});

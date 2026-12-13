@@ -31,10 +31,14 @@ const bookingInclude = {
       priceAmount: true,
       visitCharges: true,
       categoryId: true,
+      lat: true,
+      lng: true,
       provider: {
         select: {
           id: true,
           userId: true,
+          lat: true,
+          lng: true,
           user: { select: { id: true, name: true, phone: true } },
         },
       },
@@ -77,7 +81,10 @@ export class BookingsService {
     // Reads and provider-side writes are never gated.
     const currentSeeker = await this.suspension.applyExpiryReset(seeker);
     this.suspension.assertNotSuspended(currentSeeker, seeker.role.role);
-    const service = await this.prisma.service.findUnique({ where: { id: dto.serviceId } });
+    const service = await this.prisma.service.findUnique({
+      where: { id: dto.serviceId },
+      include: { provider: { select: { user: { select: { status: true } } } } },
+    });
     if (!service) throw new NotFoundException(`Service "${dto.serviceId}" was not found.`);
     // The request form only lists ACTIVE services, but that is UI
     // enforcement only: a DRAFT or INACTIVE service must not be
@@ -87,13 +94,27 @@ export class BookingsService {
         `Service "${dto.serviceId}" is ${service.status} and cannot be booked. Only ACTIVE services can be booked.`,
       );
     }
+    // A provider who toggled themselves unavailable (manual
+    // UserStatus.SUSPENDED) is hidden from the seeker service
+    // list/detail; booking them directly by UUID must fail the
+    // same way, or the toggle means nothing. Distinct message so
+    // the client can tell it from an inactive service.
+    if (service.provider?.user?.status && service.provider.user.status !== 'ACTIVE') {
+      throw new BadRequestException(
+        'This provider is not currently available and cannot be booked.',
+      );
+    }
     // A named category must be one of the provider's registered
     // assignments (primary or secondary): a booking cannot be
     // requested for a category the provider never registered,
-    // and there is no second service row to book against. When
-    // no category is named, the booking is against the service
-    // row's own category and no check runs.
-    if (dto.categoryId) {
+    // and there is no second service row to book against. The
+    // service row's own category always qualifies — it is the
+    // bookable primary — including for legacy providers with no
+    // provider_services rows at all, whose primary category the
+    // client legitimately names. When no category is named, the
+    // booking is against the service row's own category and no
+    // check runs.
+    if (dto.categoryId && dto.categoryId !== service.categoryId) {
       const assignments = await this.prisma.providerService.findMany({
         where: { providerId: service.providerId },
         select: { categoryId: true },

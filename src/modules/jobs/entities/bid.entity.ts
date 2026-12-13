@@ -24,6 +24,10 @@ export interface BidProviderSummary {
   experience: number;
   serviceAreaId: string | null;
   serviceAreaName: string | null;
+  // The provider's saved profile location (providers.lat/lng);
+  // (0, 0) means missing — no distance/pin from it.
+  lat: number;
+  lng: number;
   categories: BidProviderCategory[];
 }
 
@@ -52,6 +56,8 @@ type BidRow = Bid & {
     priceMax: number;
     priceUnit: PriceUnit;
     serviceAreaId: string | null;
+    lat?: number;
+    lng?: number;
     user: { name: string };
     serviceArea: { id: string; name: string } | null;
     providerServices: {
@@ -99,6 +105,8 @@ export function toBidEntity(
       experience: primary?.experience ?? 0,
       serviceAreaId: bid.provider.serviceAreaId,
       serviceAreaName: bid.provider.serviceArea?.name ?? null,
+      lat: bid.provider.lat ?? 0,
+      lng: bid.provider.lng ?? 0,
       categories,
     },
     jobId: bid.jobId,

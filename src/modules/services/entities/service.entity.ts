@@ -9,6 +9,12 @@ export interface ServiceProviderSummary {
   phone: string;
   status: UserStatus;
   profilePic?: string | null;
+  // The provider's saved profile location (providers.lat/lng);
+  // (0, 0) means missing. The service row's own lat/lng above is
+  // synced from this, but the summary carries it directly so
+  // distance/map UI never has to guess which row it came from.
+  lat: number;
+  lng: number;
 }
 
 // One category assignment from the provider's provider_services
@@ -62,6 +68,8 @@ type ServiceWithOptionalProvider = Service & {
     id: string;
     userId: string;
     profilePic: string | null;
+    lat?: number;
+    lng?: number;
     user: { id: string; name: string; phone: string; status: UserStatus };
   };
 };
@@ -104,6 +112,8 @@ export function toServiceEntity(
       phone: service.provider.user.phone,
       status: service.provider.user.status,
       profilePic: service.provider.profilePic,
+      lat: service.provider.lat ?? 0,
+      lng: service.provider.lng ?? 0,
     };
   }
   if (categories !== undefined) {

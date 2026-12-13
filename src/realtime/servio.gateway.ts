@@ -1,11 +1,35 @@
 import { OnGatewayConnection, WebSocketGateway, WebSocketServer } from '@nestjs/websockets';
 import type { Server, Socket } from 'socket.io';
+import { corsOriginCallback } from '../cors-origins.js';
+
+// Gateway options, exported so specs can pin them. Transports:
+// BOTH polling and websocket, explicitly — polling is socket.io's
+// fallback and must stay allowed; a websocket-only gateway cannot
+// be reached at all where the upgrade is blocked. CORS follows
+// the same rule as REST (FRONTEND_URL + *.vercel.app previews);
+// it previously allowed only http://localhost:3000, which refused
+// every production handshake before transport even mattered.
+//
+// Hosting limit, stated plainly: on Vercel serverless there is no
+// long-lived process, so a websocket cannot be held open and
+// polling sessions can land on different instances (unknown-sid
+// errors). This config makes polling work wherever the process
+// lives long enough to answer; true, reliable WebSocket needs a
+// persistent host (a long-running Node process — e.g. a small
+// VM/container PaaS) for this backend. That is the owner's
+// hosting decision, not a code change. REST stays the source of
+// truth either way: every emit below happens after its REST
+// write has already succeeded, and clients refetch over REST.
+export const SERVIO_GATEWAY_OPTIONS = {
+  cors: { origin: corsOriginCallback, credentials: true },
+  transports: ['polling', 'websocket'] as ('polling' | 'websocket')[],
+};
 
 // Push-only gateway: REST stays the source of truth, sockets only
 // notify clients after a database write has succeeded. Identity is
 // the same id-based identity as REST — the client connects with
 // `query: { userId }` and joins its own `user:<userId>` room.
-@WebSocketGateway({ cors: { origin: 'http://localhost:3000' } })
+@WebSocketGateway(SERVIO_GATEWAY_OPTIONS)
 export class ServioGateway implements OnGatewayConnection {
   @WebSocketServer()
   server!: Server;

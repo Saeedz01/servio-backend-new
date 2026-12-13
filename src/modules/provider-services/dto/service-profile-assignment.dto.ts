@@ -35,8 +35,10 @@ export const providerListingSchema = z
     about: z.string().max(2000).optional(),
     photos: z.array(z.string().max(5_000_000)).max(4).optional(),
     address: z.string().max(500).optional(),
-    lat: z.coerce.number().optional(),
-    lng: z.coerce.number().optional(),
+    // Coerced (the profile form may send strings) but range-checked:
+    // this is the provider's saved location distances start from.
+    lat: z.coerce.number().min(-90).max(90).optional(),
+    lng: z.coerce.number().min(-180).max(180).optional(),
     serviceAreaId: z.string().uuid('serviceAreaId must be a UUID.').optional().nullable(),
     visitCharges: z.coerce.number().min(0).optional(),
     priceMin: z.coerce.number().min(0).optional(),

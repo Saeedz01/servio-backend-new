@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { latitudeSchema, longitudeSchema } from '../../../common/field-schemas.js';
 
 // What a client must send to create a service. Only providerId,
 // categoryId and serviceAreaId are required; everything else
@@ -15,8 +16,8 @@ export const createServiceSchema = z.object({
   description: z.string().optional(),
   imageUrl: z.string().optional(),
   address: z.string().optional(),
-  lat: z.number().optional(),
-  lng: z.number().optional(),
+  lat: latitudeSchema.optional(),
+  lng: longitudeSchema.optional(),
   radiusKm: z.number().positive().optional(),
   priceAmount: z.number().min(0).optional(),
   priceUnit: z.enum(['PER_VISIT', 'PER_HOUR', 'FIXED']).optional(),

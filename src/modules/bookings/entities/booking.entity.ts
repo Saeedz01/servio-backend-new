@@ -37,6 +37,17 @@ export interface BookingServiceSummary {
   priceAmount: number;
   visitCharges: number;
   categoryId: string;
+  // The bookable service row's coordinates (synced from the
+  // provider's saved profile location), and the provider's saved
+  // location itself (providers.lat/lng). Together with the
+  // booking's own lat/lng (where the work is needed) these are
+  // everything the provider UI needs for distance + map. The
+  // pair (0, 0) means MISSING — never compute a distance or
+  // place a pin from it.
+  lat: number;
+  lng: number;
+  providerLat: number;
+  providerLng: number;
   // The provider's phone: the real number only once the booking is
   // unlocked, MASKED_PHONE while it is locked.
   providerPhone: string;
@@ -88,11 +99,21 @@ type BookingRow = Booking & {
   seeker?: { id: string; name: string; phone: string };
   service?: Pick<
     Service,
-    'id' | 'providerId' | 'title' | 'description' | 'priceAmount' | 'visitCharges' | 'categoryId'
+    | 'id'
+    | 'providerId'
+    | 'title'
+    | 'description'
+    | 'priceAmount'
+    | 'visitCharges'
+    | 'categoryId'
+    | 'lat'
+    | 'lng'
   > & {
     provider?: {
       id: string;
       userId: string;
+      lat?: number;
+      lng?: number;
       user: { id: string; name: string; phone: string };
     } | null;
   };
@@ -139,6 +160,10 @@ export function toBookingEntity(row: BookingRow): BookingEntity {
       priceAmount: row.service.priceAmount,
       visitCharges: row.service.visitCharges,
       categoryId: row.service.categoryId,
+      lat: row.service.lat ?? 0,
+      lng: row.service.lng ?? 0,
+      providerLat: row.service.provider?.lat ?? 0,
+      providerLng: row.service.provider?.lng ?? 0,
       providerPhone: unlocked && providerPhone ? providerPhone : MASKED_PHONE,
     };
   }

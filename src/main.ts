@@ -5,6 +5,7 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import { IoAdapter } from '@nestjs/platform-socket.io';
 import { AppModule, ObserveInstrument } from './app.module.js';
 import { PrismaExceptionFilter } from './prisma/prisma-exception.filter.js';
+import { corsOriginCallback } from './cors-origins.js';
 
 async function bootstrap() {
   const observeKey = process.env.OBSERVE_APP_KEY?.trim();
@@ -34,21 +35,10 @@ async function bootstrap() {
   // from an unapplied migration -> 503, unique/FK violations ->
   // 409/404). HttpExceptions pass through untouched.
   app.useGlobalFilters(new PrismaExceptionFilter());
-  // FRONTEND_URL = live frontend origin(s), comma-separated.
-  // Also allow any *.vercel.app preview so CORS does not block deploys.
-  const corsOrigins = (process.env.FRONTEND_URL || 'http://localhost:3000')
-    .split(',')
-    .map((o) => o.trim())
-    .filter(Boolean);
-  app.enableCors({
-    origin: (origin, callback) => {
-      if (!origin) return callback(null, true);
-      if (corsOrigins.includes(origin)) return callback(null, true);
-      if (/^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin)) return callback(null, true);
-      return callback(null, false);
-    },
-    credentials: true,
-  });
+  // One CORS rule for REST and the socket.io gateway (see
+  // cors-origins.ts): FRONTEND_URL origin(s), any *.vercel.app
+  // preview, localhost:3000 when FRONTEND_URL is unset.
+  app.enableCors({ origin: corsOriginCallback, credentials: true });
   await app.listen(process.env.PORT ?? 3000);
 }
 void bootstrap();

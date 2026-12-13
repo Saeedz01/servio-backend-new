@@ -337,6 +337,8 @@ describe('ServicesService', () => {
           id: 'provider-1',
           userId: 'user-1',
           profilePic: null,
+          lat: 30.66,
+          lng: 73.65,
           user: { id: 'user-1', name: 'Karigar', phone: '03001234567', status: 'ACTIVE' },
         },
       }),
@@ -352,6 +354,9 @@ describe('ServicesService', () => {
       phone: '03001234567',
       status: 'ACTIVE',
       profilePic: null,
+      // Saved provider location, for distance/map UI.
+      lat: 30.66,
+      lng: 73.65,
     });
     const findArg = prisma.service.findMany.mock.calls[0][0] as Record<string, unknown>;
     expect(findArg.include).toEqual({
