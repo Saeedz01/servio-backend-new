@@ -1,4 +1,4 @@
-import type { PriceUnit, Provider, Prisma, Role, User, UserStatus } from '@prisma/client';
+import type { Provider, Prisma, Role, User, UserStatus } from '@prisma/client';
 
 export interface ProviderAvailability {
   days?: string[];
@@ -11,13 +11,18 @@ export interface ProviderListingEntity {
   address: string;
   lat: number;
   lng: number;
-  serviceAreaId: string | null;
+  locationName: string;
   visitCharges: number;
   priceMin: number;
   priceMax: number;
-  priceUnit: PriceUnit;
   availability: ProviderAvailability;
 }
+
+// The value a phone takes on the public user reads (GET /users
+// and GET /users/:id): both numbers stay hidden until a token is
+// spent on a booking/job unlock, so these reads NEVER carry real
+// digits — the same sentinel the booking/job mappers use.
+export const MASKED_PHONE = 'masked';
 
 // What the API returns for a user. The password hash is NEVER included.
 // lastStrikeResetAt stays internal and is never exposed here.
@@ -43,7 +48,9 @@ type UserRow = User & { role: Role; provider: Provider | null };
 function asAvailability(value: Prisma.JsonValue): ProviderAvailability {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
   const obj = value as Record<string, unknown>;
-  const days = Array.isArray(obj.days) ? obj.days.filter((d): d is string => typeof d === 'string') : undefined;
+  const days = Array.isArray(obj.days)
+    ? obj.days.filter((d): d is string => typeof d === 'string')
+    : undefined;
   const hours = typeof obj.hours === 'string' ? obj.hours : undefined;
   return { ...(days ? { days } : {}), ...(hours ? { hours } : {}) };
 }
@@ -55,21 +62,26 @@ function toProviderListing(provider: Provider): ProviderListingEntity {
     address: provider.address ?? '',
     lat: provider.lat ?? 0,
     lng: provider.lng ?? 0,
-    serviceAreaId: provider.serviceAreaId ?? null,
+    locationName: provider.locationName ?? '',
     visitCharges: provider.visitCharges ?? 0,
     priceMin: provider.priceMin ?? 0,
     priceMax: provider.priceMax ?? 0,
-    priceUnit: provider.priceUnit ?? 'PER_VISIT',
     availability: asAvailability(provider.availability as Prisma.JsonValue),
   };
 }
 
-export function toUserEntity(user: UserRow, approvedStrikes = 0): UserEntity {
+export function toUserEntity(
+  user: UserRow,
+  approvedStrikes = 0,
+  options?: { maskPhone?: boolean },
+): UserEntity {
   const suspendedUntil = user.suspendedUntil ?? null;
   return {
     id: user.id,
     name: user.name,
-    phone: user.phone,
+    // Only the self responses (register/login/update) carry the
+    // caller's own number; public reads pass maskPhone.
+    phone: options?.maskPhone ? MASKED_PHONE : user.phone,
     role: user.role.role,
     status: user.status,
     profilePic: user.provider?.profilePic ?? null,
@@ -77,7 +89,9 @@ export function toUserEntity(user: UserRow, approvedStrikes = 0): UserEntity {
     providerListing: user.provider ? toProviderListing(user.provider) : null,
     suspendedUntil,
     isSuspended:
-      user.role.role === 'seeker' && suspendedUntil !== null && suspendedUntil.getTime() > Date.now(),
+      user.role.role === 'seeker' &&
+      suspendedUntil !== null &&
+      suspendedUntil.getTime() > Date.now(),
     approvedStrikes,
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,

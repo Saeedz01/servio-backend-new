@@ -1,4 +1,4 @@
-// Seeds the database with roles, areas, categories and three demo
+// Seeds the database with roles, categories and three demo
 // users (admin, provider, seeker) plus a provider_services profile
 // (up to 3 categories) and one bookable services row for the primary
 // category — matching signup + dashboard details (no specialty /
@@ -21,16 +21,6 @@ try {
 }
 
 const prisma = new PrismaClient();
-
-const AREAS = [
-  { name: 'Depalpur', nameRoman: 'Depalpur', slug: 'depalpur' },
-  { name: 'Haveli Lakha', nameRoman: 'Haveli Lakha', slug: 'haveli-lakha' },
-  { name: 'Hujra Shah Muqeem', nameRoman: 'Hujra Shah Muqeem', slug: 'hujra-shah-muqeem' },
-  { name: 'Basirpur', nameRoman: 'Basirpur', slug: 'basirpur' },
-  { name: 'Okara City', nameRoman: 'Okara City', slug: 'okara-city' },
-  { name: 'Okara Cantt', nameRoman: 'Okara Cantt', slug: 'okara-cantt' },
-  { name: 'Other', nameRoman: 'Other', slug: 'other' },
-];
 
 const CATEGORIES = [
   {
@@ -111,17 +101,6 @@ async function main(): Promise<void> {
       create: { role: roleName },
     });
     roles[roleName] = role.id;
-  }
-
-  // Service areas (canonical localities — also used as the city filter).
-  const areas: Record<string, string> = {};
-  for (const area of AREAS) {
-    const row = await prisma.serviceArea.upsert({
-      where: { slug: area.slug },
-      update: { name: area.name, nameRoman: area.nameRoman },
-      create: { ...area, isActive: true },
-    });
-    areas[area.slug] = row.id;
   }
 
   // Service categories
@@ -232,11 +211,10 @@ async function main(): Promise<void> {
       address: 'Depalpur main bazaar',
       lat: 30.66,
       lng: 73.65,
-      serviceAreaId: areas.depalpur,
+      locationName: 'Depalpur',
       visitCharges: 200,
       priceMin: 1000,
       priceMax: 3000,
-      priceUnit: 'PER_VISIT',
       availability,
       photos: [],
     },
@@ -296,12 +274,11 @@ async function main(): Promise<void> {
     address: 'Depalpur main bazaar',
     lat: 30.66,
     lng: 73.65,
+    locationName: 'Depalpur',
     radiusKm: 10,
     priceAmount: 1000,
-    priceUnit: 'PER_VISIT' as const,
     availability,
     status: 'ACTIVE' as const,
-    serviceAreaId: areas.depalpur,
     experience: 8,
     visitCharges: 200,
     specialty: [] as string[],
@@ -350,7 +327,7 @@ async function main(): Promise<void> {
   });
 
   console.log(
-    `Seed done: 3 roles, 7 areas, 10 categories, ${subcategoryCount} subcategories, 3 users, provider_services profile + 1 primary service, provider wallet, platform settings.`,
+    `Seed done: 3 roles, 10 categories, ${subcategoryCount} subcategories, 3 users, provider_services profile + 1 primary service, provider wallet, platform settings.`,
   );
 }
 

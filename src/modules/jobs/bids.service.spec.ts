@@ -38,10 +38,10 @@ function bidRow(overrides: Record<string, unknown> = {}) {
       about: 'Fan wiring',
       priceMin: 1500,
       priceMax: 3000,
-      priceUnit: 'PER_VISIT',
-      serviceAreaId: 'area-1',
+      lat: 30.66,
+      lng: 73.65,
+      locationName: 'Basirpur',
       user: { name: 'Rafiq Ahmed' },
-      serviceArea: { id: 'area-1', name: 'Basirpur' },
       providerServices: [
         {
           categoryId: 'cat-1',
@@ -115,6 +115,10 @@ describe('BidsService', () => {
     expect(created.status).toBe('PENDING');
     expect(created.price).toBe(1200);
     expect(created.provider.name).toBe('Rafiq Ahmed');
+    expect(created.provider.locationName).toBe('Basirpur');
+    expect(created.provider).not.toHaveProperty('phone');
+    expect(created.provider).not.toHaveProperty('priceUnit');
+    expect(created.provider).not.toHaveProperty('serviceAreaId');
   });
 
   it('create: emits bid.placed to the seeker room after the write, with the job id', async () => {

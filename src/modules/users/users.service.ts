@@ -10,6 +10,11 @@ import {
 import { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import {
+  REAL_COORDINATES_MESSAGE,
+  isRealCoordinatePair,
+  isValidOptionalCoordinatePair,
+} from '../../common/field-schemas.js';
 import type { CreateUserDto } from './dto/create-user.dto.js';
 import type { UpdateUserDto } from './dto/update-user.dto.js';
 import type { LoginDto } from './dto/login.dto.js';
@@ -74,6 +79,15 @@ export class UsersService {
         'providerListing is only allowed when registering a provider.',
       );
     }
+    // A provider listing carries the signup location: it must be
+    // a real coordinate pair (the DTO enforces this too; direct
+    // callers get the same clear 400 here).
+    if (
+      dto.providerListing &&
+      !isRealCoordinatePair(dto.providerListing.lat, dto.providerListing.lng)
+    ) {
+      throw new BadRequestException(REAL_COORDINATES_MESSAGE);
+    }
     const password = await bcrypt.hash(dto.password, 10);
     const serviceProfile = dto.serviceProfile;
     const listing = dto.providerListing;
@@ -96,11 +110,10 @@ export class UsersService {
                           address: listing.address?.trim() ?? '',
                           lat: listing.lat ?? 0,
                           lng: listing.lng ?? 0,
-                          serviceAreaId: listing.serviceAreaId ?? null,
+                          locationName: listing.locationName?.trim() ?? '',
                           visitCharges: listing.visitCharges ?? 0,
                           priceMin: listing.priceMin ?? 0,
                           priceMax: listing.priceMax ?? 0,
-                          priceUnit: listing.priceUnit ?? 'PER_VISIT',
                           availability: (listing.availability ?? {}) as object,
                         }
                       : {}),
@@ -118,14 +131,6 @@ export class UsersService {
       throw new BadRequestException(
         'providerListing is required when serviceProfile is provided.',
       );
-    }
-    if (listing.serviceAreaId) {
-      const area = await this.prisma.serviceArea.findUnique({
-        where: { id: listing.serviceAreaId },
-      });
-      if (!area) {
-        throw new NotFoundException(`Service area "${listing.serviceAreaId}" was not found.`);
-      }
     }
     // Validate categories/limits before the write TX so Neon
     // interactive transactions on Vercel stay short (avoids P2028).
@@ -150,11 +155,10 @@ export class UsersService {
                 address: listing.address?.trim() ?? '',
                 lat: listing.lat ?? 0,
                 lng: listing.lng ?? 0,
-                serviceAreaId: listing.serviceAreaId ?? null,
+                locationName: listing.locationName?.trim() ?? '',
                 visitCharges: listing.visitCharges ?? 0,
                 priceMin: listing.priceMin ?? 0,
                 priceMax: listing.priceMax ?? 0,
-                priceUnit: listing.priceUnit ?? 'PER_VISIT',
                 availability: (listing.availability ?? {}) as object,
                 // Every new provider starts the month with 40 coins.
                 tokenWallet: { create: { balance: 40 } },
@@ -232,6 +236,9 @@ export class UsersService {
     return toUserEntity({ ...user, suspendedUntil: current.suspendedUntil }, approvedStrikes);
   }
 
+  // GET /users: phones are ALWAYS masked here — both numbers stay
+  // hidden until a token is spent on a booking/job unlock, and
+  // this list is not an unlock surface.
   async findAll(): Promise<UserEntity[]> {
     const users = await this.prisma.user.findMany({
       include: userInclude,
@@ -239,11 +246,24 @@ export class UsersService {
     });
     // One strike count per user (N+1, accepted: see user.entity.ts).
     return Promise.all(
-      users.map(async (user) => toUserEntity(user, await this.suspension.countStrikes(user.id))),
+      users.map(async (user) =>
+        toUserEntity(user, await this.suspension.countStrikes(user.id), { maskPhone: true }),
+      ),
     );
   }
 
+  // GET /users/:id: phone ALWAYS masked, like the list. Internal
+  // callers that need the self response (update/remove/lift
+  // returns, the status-change actor check) use findOneSelf.
   async findOne(id: string): Promise<UserEntity> {
+    return this.findOneInternal(id, true);
+  }
+
+  private async findOneSelf(id: string): Promise<UserEntity> {
+    return this.findOneInternal(id, false);
+  }
+
+  private async findOneInternal(id: string, maskPhone: boolean): Promise<UserEntity> {
     const user = await this.prisma.user.findUnique({ where: { id }, include: userInclude });
     if (!user) {
       throw new NotFoundException(`User "${id}" was not found.`);
@@ -252,11 +272,19 @@ export class UsersService {
     // suspended or not — the frontend suspension screen depends
     // on reading isSuspended / suspendedUntil from this response.
     const approvedStrikes = await this.suspension.countStrikes(id);
-    return toUserEntity(user, approvedStrikes);
+    return toUserEntity(user, approvedStrikes, { maskPhone });
   }
 
   async update(id: string, dto: UpdateUserDto): Promise<UserEntity> {
-    await this.findOne(id);
+    await this.findOneSelf(id);
+    // A profile-location patch must carry a complete real pair
+    // (DTO enforces it too; same clear 400 for direct callers).
+    if (
+      dto.providerListing &&
+      !isValidOptionalCoordinatePair(dto.providerListing.lat, dto.providerListing.lng)
+    ) {
+      throw new BadRequestException(REAL_COORDINATES_MESSAGE);
+    }
     const { profilePic, password, actorId, providerListing, ...rest } = dto;
     // Status-change guard. The target check above runs first, so an
     // unknown target is a 404 as before; this guard then runs before
@@ -277,7 +305,7 @@ export class UsersService {
       if (!actorId) {
         throw new ForbiddenException('actorId is required to change a user status.');
       }
-      const actor = await this.findOne(actorId);
+      const actor = await this.findOneSelf(actorId);
       if (actorId !== id && actor.role !== 'admin') {
         throw new ForbiddenException('Only the user themselves or an admin can change a status.');
       }
@@ -297,16 +325,6 @@ export class UsersService {
     if (profilePic !== undefined || providerListing) {
       const provider = await this.prisma.provider.findUnique({ where: { userId: id } });
       if (provider) {
-        if (providerListing?.serviceAreaId) {
-          const area = await this.prisma.serviceArea.findUnique({
-            where: { id: providerListing.serviceAreaId },
-          });
-          if (!area) {
-            throw new NotFoundException(
-              `Service area "${providerListing.serviceAreaId}" was not found.`,
-            );
-          }
-        }
         await this.prisma.$transaction(async (tx) => {
           await tx.provider.update({
             where: { id: provider.id },
@@ -321,8 +339,8 @@ export class UsersService {
                 : {}),
               ...(providerListing?.lat !== undefined ? { lat: providerListing.lat } : {}),
               ...(providerListing?.lng !== undefined ? { lng: providerListing.lng } : {}),
-              ...(providerListing?.serviceAreaId !== undefined
-                ? { serviceAreaId: providerListing.serviceAreaId }
+              ...(providerListing?.locationName !== undefined
+                ? { locationName: providerListing.locationName.trim() }
                 : {}),
               ...(providerListing?.visitCharges !== undefined
                 ? { visitCharges: providerListing.visitCharges }
@@ -332,9 +350,6 @@ export class UsersService {
                 : {}),
               ...(providerListing?.priceMax !== undefined
                 ? { priceMax: providerListing.priceMax }
-                : {}),
-              ...(providerListing?.priceUnit !== undefined
-                ? { priceUnit: providerListing.priceUnit }
                 : {}),
               ...(providerListing?.availability !== undefined
                 ? { availability: providerListing.availability as object }
@@ -347,7 +362,7 @@ export class UsersService {
         });
       }
     }
-    return this.findOne(id);
+    return this.findOneSelf(id);
   }
 
   // Lift a strike suspension early, by an admin. Order of checks:
@@ -418,7 +433,7 @@ export class UsersService {
         },
       });
     });
-    return this.findOne(id);
+    return this.findOneSelf(id);
   }
 
   // A user's suspension history, newest first, for an admin. No

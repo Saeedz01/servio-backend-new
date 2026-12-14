@@ -8,6 +8,11 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import {
+  REAL_COORDINATES_MESSAGE,
+  isRealCoordinatePair,
+  isValidOptionalCoordinatePair,
+} from '../../common/field-schemas.js';
 import { ServioGateway } from '../../realtime/servio.gateway.js';
 import { SettingsService } from '../settings/settings.service.js';
 import { SuspensionService } from '../users/suspension.service.js';
@@ -86,6 +91,11 @@ export class JobsService {
   // seeker inside a strike suspension is refused (403, with the
   // suspension end time) after an expired suspension is cleared.
   async create(dto: CreateJobDto): Promise<JobEntity> {
+    // Real location required (DTO enforces it too; direct
+    // callers get the same clear 400, never a stored 0,0 row).
+    if (!isRealCoordinatePair(dto.latitude, dto.longitude)) {
+      throw new BadRequestException(REAL_COORDINATES_MESSAGE);
+    }
     const seeker = await this.prisma.user.findUnique({
       where: { id: dto.seekerId },
       include: { role: true },
@@ -111,8 +121,9 @@ export class JobsService {
         title: dto.title,
         description: dto.description ?? '',
         address: dto.address ?? '',
-        latitude: dto.latitude ?? 0,
-        longitude: dto.longitude ?? 0,
+        latitude: dto.latitude,
+        longitude: dto.longitude,
+        locationName: dto.locationName?.trim() ?? '',
         requestedAt: dto.requestedAt,
       },
       include: jobInclude,
@@ -211,6 +222,9 @@ export class JobsService {
   // strike-suspended seeker may not edit: the gate runs on the
   // job's seekerId before any write, ahead of the PENDING check.
   async update(id: string, dto: UpdateJobDto): Promise<JobEntity> {
+    if (!isValidOptionalCoordinatePair(dto.latitude, dto.longitude)) {
+      throw new BadRequestException(REAL_COORDINATES_MESSAGE);
+    }
     const existing = await this.findOne(id);
     await this.gateSeeker(existing.seekerId);
     if (existing.status !== 'PENDING') {
@@ -224,7 +238,10 @@ export class JobsService {
         throw new NotFoundException(`Service category "${dto.categoryId}" was not found.`);
       }
     }
-    const data: Prisma.JobUpdateInput = { ...dto };
+    const data: Prisma.JobUpdateInput = {
+      ...dto,
+      ...(dto.locationName !== undefined ? { locationName: dto.locationName.trim() } : {}),
+    };
     const job = await this.prisma.job.update({ where: { id }, data, include: jobInclude });
     return toJobEntity(job);
   }

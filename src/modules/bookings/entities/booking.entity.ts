@@ -25,7 +25,8 @@ export function isBookingContactVisible(row: {
 }): boolean {
   return (
     row.contactUnlocked &&
-    (row.contactExpiresAt === null || row.contactExpiresAt.getTime() > Date.now())
+    (row.contactExpiresAt === null ||
+      row.contactExpiresAt.getTime() > Date.now())
   );
 }
 
@@ -46,10 +47,13 @@ export interface BookingServiceSummary {
   // place a pin from it.
   lat: number;
   lng: number;
+  locationName: string;
   providerLat: number;
   providerLng: number;
+  providerLocationName: string;
   // The provider's phone: the real number only once the booking is
-  // unlocked, MASKED_PHONE while it is locked.
+  // unlocked AND the caller is a party to it, MASKED_PHONE
+  // otherwise (locked, expired, or a non-party/no identity).
   providerPhone: string;
 }
 
@@ -57,7 +61,8 @@ export interface BookingSeekerSummary {
   id: string;
   name: string;
   // The seeker's phone: the real number only once the booking is
-  // unlocked, MASKED_PHONE while it is locked.
+  // unlocked AND the caller is a party to it, MASKED_PHONE
+  // otherwise (locked, expired, or a non-party/no identity).
   phone: string;
 }
 
@@ -71,6 +76,7 @@ export interface BookingEntity {
   address: string;
   lat: number;
   lng: number;
+  locationName: string;
   note: string;
   neededAt: Date;
   status: BookingStatus;
@@ -108,24 +114,48 @@ type BookingRow = Booking & {
     | 'categoryId'
     | 'lat'
     | 'lng'
+    | 'locationName'
   > & {
     provider?: {
       id: string;
       userId: string;
       lat?: number;
       lng?: number;
+      locationName?: string;
       user: { id: string; name: string; phone: string };
     } | null;
   };
 };
 
-export function toBookingEntity(row: BookingRow): BookingEntity {
-  // Phones follow EFFECTIVE visibility (unlock + unexpired);
-  // the contactUnlocked field below keeps the stored value.
-  const unlocked = isBookingContactVisible({
-    contactUnlocked: row.contactUnlocked,
-    contactExpiresAt: row.contactExpiresAt ?? null,
-  });
+// Caller identity for the phone gate: the seekerId / providerId
+// the caller claims (there is no auth layer yet — real auth
+// replaces this later). Unlocked numbers are shown ONLY to a
+// party: the booking's seeker, or the provider who owns the
+// booked service. No identity, or an identity that is not a
+// party, always gets MASKED_PHONE — even on an unlocked booking.
+export interface BookingViewer {
+  seekerId?: string;
+  providerId?: string;
+}
+
+export function toBookingEntity(
+  row: BookingRow,
+  viewer?: BookingViewer,
+): BookingEntity {
+  // Phones follow EFFECTIVE visibility (unlock + unexpired) AND
+  // party identity; the contactUnlocked field below keeps the
+  // stored value.
+  const isParty =
+    (viewer?.seekerId !== undefined && viewer.seekerId === row.seekerId) ||
+    (viewer?.providerId !== undefined &&
+      row.service !== undefined &&
+      viewer.providerId === row.service.providerId);
+  const unlocked =
+    isParty &&
+    isBookingContactVisible({
+      contactUnlocked: row.contactUnlocked,
+      contactExpiresAt: row.contactExpiresAt ?? null,
+    });
   const entity: BookingEntity = {
     id: row.id,
     seekerId: row.seekerId,
@@ -134,6 +164,7 @@ export function toBookingEntity(row: BookingRow): BookingEntity {
     address: row.address,
     lat: row.lat,
     lng: row.lng,
+    locationName: row.locationName ?? '',
     note: row.note,
     neededAt: row.neededAt,
     status: row.status,
@@ -162,8 +193,10 @@ export function toBookingEntity(row: BookingRow): BookingEntity {
       categoryId: row.service.categoryId,
       lat: row.service.lat ?? 0,
       lng: row.service.lng ?? 0,
+      locationName: row.service.locationName ?? '',
       providerLat: row.service.provider?.lat ?? 0,
       providerLng: row.service.provider?.lng ?? 0,
+      providerLocationName: row.service.provider?.locationName ?? '',
       providerPhone: unlocked && providerPhone ? providerPhone : MASKED_PHONE,
     };
   }

@@ -1,18 +1,13 @@
-import { Controller, Get, Param } from '@nestjs/common';
-import { ServicesService } from './services.service.js';
+import { Controller, Get, NotFoundException } from '@nestjs/common';
 
-// Read-only: areas are managed by seeding, not by the API.
+// DEAD FILE — not registered in ServicesModule, so no route is
+// served. The service-area catalog is removed (location is now
+// coordinates + locationName); this file is left unreferenced
+// for the coordinator to delete in the push.
 @Controller('service-areas')
 export class ServiceAreasController {
-  constructor(private readonly servicesService: ServicesService) {}
-
   @Get()
-  findAll() {
-    return this.servicesService.findAllAreas();
-  }
-
-  @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.servicesService.findOneArea(id);
+  findAll(): never {
+    throw new NotFoundException('Service areas no longer exist.');
   }
 }

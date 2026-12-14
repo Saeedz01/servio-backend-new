@@ -8,7 +8,15 @@ const SEEKER_ID = '11111111-1111-4111-8111-111111111111';
 const CATEGORY_ID = '22222222-2222-4222-8222-222222222222';
 
 function validJob(overrides: Record<string, unknown> = {}) {
-  return { seekerId: SEEKER_ID, categoryId: CATEGORY_ID, title: 'Fix the fan', ...overrides };
+  return {
+    seekerId: SEEKER_ID,
+    categoryId: CATEGORY_ID,
+    title: 'Fix the fan',
+    latitude: 30.66,
+    longitude: 73.65,
+    locationName: 'Depalpur',
+    ...overrides,
+  };
 }
 
 describe('createJobSchema markup stripping', () => {
@@ -59,11 +67,26 @@ describe('createJobSchema requestedAt and coordinates', () => {
     expect(parsed.requestedAt?.getTime()).toBe(now.getTime());
   });
 
-  it('range-checks latitude/longitude', () => {
+  it('range-checks latitude/longitude and requires a real pair', () => {
     expect(createJobSchema.safeParse(validJob({ latitude: 999 })).success).toBe(false);
     expect(createJobSchema.safeParse(validJob({ longitude: -999 })).success).toBe(false);
     expect(
       createJobSchema.safeParse(validJob({ latitude: 30.66, longitude: 73.65 })).success,
+    ).toBe(true);
+    // Missing, half, or 0,0 coordinates are rejected.
+    const { latitude: _lat, longitude: _lng, ...noCoords } = validJob();
+    expect(createJobSchema.safeParse(noCoords).success).toBe(false);
+    expect(createJobSchema.safeParse({ ...noCoords, latitude: 30.66 }).success).toBe(false);
+    expect(
+      createJobSchema.safeParse(validJob({ latitude: 0, longitude: 0 })).success,
+    ).toBe(false);
+    // Update: omitted pair is fine, a half/0,0 pair is not.
+    expect(updateJobSchema.safeParse({ title: 'New' }).success).toBe(true);
+    expect(updateJobSchema.safeParse({ latitude: 30.66 }).success).toBe(false);
+    expect(updateJobSchema.safeParse({ latitude: 0, longitude: 0 }).success).toBe(false);
+    expect(
+      updateJobSchema.safeParse({ latitude: 30.66, longitude: 73.65, locationName: 'Depalpur' })
+        .success,
     ).toBe(true);
   });
 });

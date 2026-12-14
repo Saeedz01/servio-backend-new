@@ -60,6 +60,7 @@ function jobRow(overrides: Record<string, unknown> = {}) {
     address: 'Depalpur',
     latitude: 30.66,
     longitude: 73.65,
+    locationName: 'Depalpur',
     status: 'PENDING',
     requestedAt: new Date(),
     createdAt: new Date(),
@@ -91,7 +92,7 @@ describe('JobsService', () => {
     const service = new JobsService(prisma as unknown as PrismaService);
 
     await expect(
-      service.create({ seekerId: 'user-1', categoryId: 'cat-1', title: 'Fix fan' }),
+      service.create({ seekerId: 'user-1', categoryId: 'cat-1', title: 'Fix fan', latitude: 30.66, longitude: 73.65, locationName: 'Depalpur' }),
     ).rejects.toBeInstanceOf(ForbiddenException);
   });
 
@@ -101,13 +102,13 @@ describe('JobsService', () => {
     const service = new JobsService(prisma as unknown as PrismaService);
 
     await expect(
-      service.create({ seekerId: 'missing', categoryId: 'cat-1', title: 'Fix fan' }),
+      service.create({ seekerId: 'missing', categoryId: 'cat-1', title: 'Fix fan', latitude: 30.66, longitude: 73.65, locationName: 'Depalpur' }),
     ).rejects.toBeInstanceOf(NotFoundException);
 
     prisma.user.findUnique.mockResolvedValue(seekerUser('seeker'));
     prisma.serviceCategory.findUnique.mockResolvedValue(null);
     await expect(
-      service.create({ seekerId: 'user-1', categoryId: 'missing', title: 'Fix fan' }),
+      service.create({ seekerId: 'user-1', categoryId: 'missing', title: 'Fix fan', latitude: 30.66, longitude: 73.65, locationName: 'Depalpur' }),
     ).rejects.toBeInstanceOf(NotFoundException);
   });
 
@@ -124,6 +125,9 @@ describe('JobsService', () => {
       seekerId: 'user-1',
       categoryId: 'cat-1',
       title: 'Fix fan',
+      latitude: 30.66,
+      longitude: 73.65,
+      locationName: 'Depalpur',
     });
 
     expect(created.status).toBe('PENDING');
@@ -136,7 +140,14 @@ describe('JobsService', () => {
     const until = new Date(Date.now() + 60_000);
     prisma.user.findUnique.mockResolvedValue({ ...seekerUser('seeker'), suspendedUntil: until });
     const service = new JobsService(prisma as unknown as PrismaService);
-    const dto = { seekerId: 'user-1', categoryId: 'cat-1', title: 'Fix fan' };
+    const dto = {
+      seekerId: 'user-1',
+      categoryId: 'cat-1',
+      title: 'Fix fan',
+      latitude: 30.66,
+      longitude: 73.65,
+      locationName: 'Depalpur',
+    };
 
     try {
       await service.create(dto);
@@ -633,6 +644,9 @@ describe('JobsService', () => {
       seekerId: 'user-1',
       categoryId: 'cat-1',
       title: 'Fix fan',
+      latitude: 30.66,
+      longitude: 73.65,
+      locationName: 'Depalpur',
     });
     expect(created.seeker.phone).toBe(MASKED_PHONE);
     expect(created.seeker.phone).not.toBe('0300-1111111');

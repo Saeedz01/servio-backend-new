@@ -1,4 +1,10 @@
 import { z } from 'zod';
+import {
+  REAL_COORDINATES_MESSAGE,
+  isRealCoordinatePair,
+  isValidOptionalCoordinatePair,
+  locationNameSchema,
+} from '../../../common/field-schemas.js';
 
 // Category assignment only — listing fields live on `providers`.
 export const serviceProfileAssignmentSchema = z.object({
@@ -39,11 +45,10 @@ export const providerListingSchema = z
     // this is the provider's saved location distances start from.
     lat: z.coerce.number().min(-90).max(90).optional(),
     lng: z.coerce.number().min(-180).max(180).optional(),
-    serviceAreaId: z.string().uuid('serviceAreaId must be a UUID.').optional().nullable(),
+    locationName: locationNameSchema,
     visitCharges: z.coerce.number().min(0).optional(),
     priceMin: z.coerce.number().min(0).optional(),
     priceMax: z.coerce.number().min(0).optional(),
-    priceUnit: z.enum(['PER_VISIT', 'PER_HOUR', 'FIXED']).optional(),
     availability: z
       .object({
         days: z.array(z.string()).optional(),
@@ -53,6 +58,12 @@ export const providerListingSchema = z
       .optional(),
   })
   .superRefine((data, ctx) => {
+    // A profile location update must carry a real pair: a
+    // half-pair or (0, 0) would silently move the provider to
+    // the missing-location sentinel.
+    if (!isValidOptionalCoordinatePair(data.lat, data.lng)) {
+      ctx.addIssue({ code: 'custom', message: REAL_COORDINATES_MESSAGE, path: ['lat'] });
+    }
     if (data.priceMin !== undefined && data.priceMax !== undefined && data.priceMax < data.priceMin) {
       ctx.addIssue({
         code: 'custom',
@@ -69,8 +80,10 @@ export const providerListingRequiredSchema = providerListingSchema.superRefine((
   if (!data.about?.trim()) {
     ctx.addIssue({ code: 'custom', message: 'about is required.', path: ['about'] });
   }
-  if (!data.serviceAreaId) {
-    ctx.addIssue({ code: 'custom', message: 'serviceAreaId is required.', path: ['serviceAreaId'] });
+  // Signup location is mandatory and real: nearest-first
+  // discovery and distance start from these coordinates.
+  if (!isRealCoordinatePair(data.lat, data.lng)) {
+    ctx.addIssue({ code: 'custom', message: REAL_COORDINATES_MESSAGE, path: ['lat'] });
   }
   if (!data.address?.trim()) {
     ctx.addIssue({ code: 'custom', message: 'address is required.', path: ['address'] });

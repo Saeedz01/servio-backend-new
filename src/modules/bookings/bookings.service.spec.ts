@@ -44,9 +44,11 @@ function bookingRow(overrides: Record<string, unknown> = {}) {
     id: 'booking-1',
     seekerId: 'seeker-1',
     serviceId: 'service-1',
+    categoryId: null,
     address: 'Depalpur',
     lat: 30.66,
     lng: 73.65,
+    locationName: 'Depalpur',
     note: 'Fan repair',
     neededAt: new Date(),
     status: 'PENDING',
@@ -63,6 +65,9 @@ function bookingRow(overrides: Record<string, unknown> = {}) {
       priceAmount: 1500,
       visitCharges: 200,
       categoryId: 'cat-1',
+      lat: 30.66,
+      lng: 73.65,
+      locationName: 'Depalpur',
       provider: {
         id: 'provider-1',
         userId: 'provider-user-1',
@@ -98,6 +103,9 @@ describe('BookingsService', () => {
       seekerId: 'seeker-1',
       serviceId: 'service-1',
       address: 'Depalpur',
+      lat: 30.66,
+      lng: 73.65,
+      locationName: 'Depalpur',
       neededAt: new Date(),
     });
 
@@ -124,6 +132,9 @@ describe('BookingsService', () => {
       seekerId: 'seeker-1',
       serviceId: 'service-1',
       address: 'Depalpur',
+      lat: 30.66,
+      lng: 73.65,
+      locationName: 'Depalpur',
       neededAt: new Date(Date.now() + 3600_000),
     };
 
@@ -152,6 +163,9 @@ describe('BookingsService', () => {
       seekerId: 'seeker-1',
       serviceId: 'service-1',
       address: 'Depalpur',
+      lat: 30.66,
+      lng: 73.65,
+      locationName: 'Depalpur',
       neededAt: new Date(Date.now() + 3600_000),
     };
 
@@ -314,6 +328,9 @@ describe('BookingsService', () => {
       serviceId: 'service-1',
       categoryId: 'cat-plumber',
       address: 'Depalpur',
+      lat: 30.66,
+      lng: 73.65,
+      locationName: 'Depalpur',
       neededAt: new Date(),
     });
 
@@ -342,6 +359,9 @@ describe('BookingsService', () => {
         serviceId: 'service-1',
         categoryId: 'cat-plumber',
         address: 'Depalpur',
+        lat: 30.66,
+        lng: 73.65,
+        locationName: 'Depalpur',
         neededAt: new Date(),
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
@@ -361,6 +381,9 @@ describe('BookingsService', () => {
       seekerId: 'seeker-1',
       serviceId: 'service-1',
       address: 'Depalpur',
+      lat: 30.66,
+      lng: 73.65,
+      locationName: 'Depalpur',
       neededAt: new Date(),
     });
 
@@ -415,6 +438,9 @@ describe('BookingsService', () => {
       seekerId: '11111111-1111-4111-8111-111111111111',
       serviceId: '22222222-2222-4222-8222-222222222222',
       address: 'Depalpur',
+      lat: 30.66,
+      lng: 73.65,
+      locationName: 'Depalpur',
       neededAt: new Date(Date.now() + 3600_000).toISOString(),
     };
     expect(createBookingSchema.safeParse(valid).success).toBe(true);
@@ -509,6 +535,7 @@ describe('BookingsService', () => {
 
     const expired = toBookingEntity(
       bookingRow({ contactUnlocked: true, contactExpiresAt: past }),
+      { seekerId: 'seeker-1' },
     );
     expect(expired.contactUnlocked).toBe(true);
     expect(expired.contactExpiresAt).toEqual(past);
@@ -518,6 +545,7 @@ describe('BookingsService', () => {
 
     const active = toBookingEntity(
       bookingRow({ contactUnlocked: true, contactExpiresAt: future }),
+      { providerId: 'provider-1' },
     );
     expect(active.seeker?.phone).toBe('0300-1111111');
     expect(isBookingContactVisible({ contactUnlocked: true, contactExpiresAt: future })).toBe(true);
@@ -526,12 +554,14 @@ describe('BookingsService', () => {
     // current settings say — the row is never rewritten.
     const grandfathered = toBookingEntity(
       bookingRow({ contactUnlocked: true, contactExpiresAt: null }),
+      { seekerId: 'seeker-1' },
     );
     expect(grandfathered.seeker?.phone).toBe('0300-1111111');
     expect(isBookingContactVisible({ contactUnlocked: true, contactExpiresAt: null })).toBe(true);
 
     const locked = toBookingEntity(
       bookingRow({ contactUnlocked: false, contactExpiresAt: null }),
+      { seekerId: 'seeker-1' },
     );
     expect(locked.seeker?.phone).toBe(MASKED_PHONE);
   });
@@ -557,6 +587,9 @@ describe('BookingsService', () => {
       serviceId: 'service-1',
       categoryId: 'cat-electrician',
       address: 'Depalpur',
+      lat: 30.66,
+      lng: 73.65,
+      locationName: 'Depalpur',
       neededAt: new Date(),
     });
 
@@ -581,13 +614,16 @@ describe('BookingsService', () => {
         seekerId: 'seeker-1',
         serviceId: 'service-1',
         address: 'Depalpur',
+        lat: 30.66,
+        lng: 73.65,
+        locationName: 'Depalpur',
         neededAt: new Date(),
       }),
     ).rejects.toThrow('not currently available');
     expect(prisma.booking.create).not.toHaveBeenCalled();
   });
 
-  it('create: omitted lat/lng store as 0,0 (missing); given coordinates store as sent', async () => {
+  it('create: missing or 0,0 coordinates are a 400; given coordinates + locationName store as sent', async () => {
     const prisma = makePrismaMock();
     prisma.user.findUnique.mockResolvedValue(seekerUser());
     prisma.service.findUnique.mockResolvedValue({ id: 'service-1', status: 'ACTIVE' });
@@ -595,26 +631,33 @@ describe('BookingsService', () => {
       bookingRow({ ...data, categoryId: null }),
     );
     const service = new BookingsService(prisma as unknown as PrismaService);
-
-    const noLocation = await service.create({
+    const base = {
       seekerId: 'seeker-1',
       serviceId: 'service-1',
       address: 'Depalpur',
       neededAt: new Date(),
-    });
-    expect(noLocation.lat).toBe(0);
-    expect(noLocation.lng).toBe(0);
+    };
+
+    await expect(
+      service.create(base as never),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(
+      service.create({ ...base, lat: 0, lng: 0 }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(
+      service.create({ ...base, lat: 999, lng: 73.65 }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(prisma.booking.create).not.toHaveBeenCalled();
 
     const withLocation = await service.create({
-      seekerId: 'seeker-1',
-      serviceId: 'service-1',
-      address: 'Depalpur',
+      ...base,
       lat: 30.66,
       lng: 73.65,
-      neededAt: new Date(),
+      locationName: 'Depalpur',
     });
     expect(withLocation.lat).toBe(30.66);
     expect(withLocation.lng).toBe(73.65);
+    expect(withLocation.locationName).toBe('Depalpur');
   });
 
   it('findAll: zero bookings is a successful empty list, not an error', async () => {
@@ -639,11 +682,13 @@ describe('BookingsService', () => {
           categoryId: 'cat-1',
           lat: 30.7,
           lng: 73.7,
+          locationName: 'Depalpur',
           provider: {
             id: 'provider-1',
             userId: 'provider-user-1',
             lat: 30.71,
             lng: 73.71,
+            locationName: 'Depalpur',
             user: { id: 'provider-user-1', name: 'Rafiq Ahmed', phone: '0300-2222222' },
           },
         },
@@ -654,6 +699,9 @@ describe('BookingsService', () => {
     expect(entity.service?.lat).toBe(30.7);
     expect(entity.service?.providerLat).toBe(30.71);
     expect(entity.service?.providerLng).toBe(73.71);
+    expect(entity.locationName).toBe('Depalpur');
+    expect(entity.service?.locationName).toBe('Depalpur');
+    expect(entity.service?.providerLocationName).toBe('Depalpur');
   });
 
   it('createBookingSchema: impossible and malformed neededAt are rejected, never shifted', () => {
@@ -661,6 +709,9 @@ describe('BookingsService', () => {
       seekerId: '11111111-1111-4111-8111-111111111111',
       serviceId: '22222222-2222-4222-8222-222222222222',
       address: 'Depalpur',
+      lat: 30.66,
+      lng: 73.65,
+      locationName: 'Depalpur',
     };
     for (const neededAt of [
       '2026-11-31T10:00:00.000Z',
@@ -689,10 +740,17 @@ describe('BookingsService', () => {
     expect(
       createBookingSchema.safeParse({ ...valid, neededAt: future, lng: -999 }).success,
     ).toBe(false);
-    // Missing location is allowed: address is the required field.
-    expect(createBookingSchema.safeParse({ ...valid, neededAt: future }).success).toBe(
-      true,
-    );
+    // Missing, half, or 0,0 coordinates are rejected: a real
+    // location is required on every booking.
+    const { lat: _lat, lng: _lng, ...noCoords } = valid;
+    expect(createBookingSchema.safeParse({ ...noCoords, neededAt: future }).success).toBe(false);
+    expect(
+      createBookingSchema.safeParse({ ...noCoords, lat: 30.66, neededAt: future }).success,
+    ).toBe(false);
+    expect(
+      createBookingSchema.safeParse({ ...valid, lat: 0, lng: 0, neededAt: future }).success,
+    ).toBe(false);
+    expect(createBookingSchema.safeParse({ ...valid, neededAt: future }).success).toBe(true);
   });
 
 });

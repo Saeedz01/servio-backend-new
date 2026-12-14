@@ -490,7 +490,10 @@ export class ProviderServicesService {
     primary: ProviderService,
   ): Promise<void> {
     const provider = await tx.provider.findUnique({ where: { id: primary.providerId } });
-    if (!provider?.serviceAreaId) return;
+    if (!provider) return;
+    // No area gate: every provider with a primary assignment gets
+    // the ONE bookable ACTIVE services row, visible and bookable,
+    // whether or not a location name has resolved yet.
     const category = await tx.serviceCategory.findUnique({ where: { id: primary.categoryId } });
     const title = category?.name ?? '';
     const availability =
@@ -509,27 +512,26 @@ export class ProviderServicesService {
     // gallery photos stay on provider.photos; embedding them here
     // during register doubles the TX payload and trips Neon P2028
     // on serverless.
-    const firstPhoto = provider.photos[0] || provider.profilePic || '';
+    const firstPhoto = provider.photos?.[0] || provider.profilePic || '';
     const imageUrl =
       firstPhoto.startsWith('data:') && firstPhoto.length > 2048 ? '' : firstPhoto;
     const data = {
       title,
-      description: provider.about,
+      description: provider.about ?? '',
       imageUrl,
-      address: provider.address,
-      lat: provider.lat,
-      lng: provider.lng,
+      address: provider.address ?? '',
+      lat: provider.lat ?? 0,
+      lng: provider.lng ?? 0,
+      locationName: provider.locationName ?? '',
       radiusKm: 10,
       // Bookable row keeps a single amount — use the range floor.
-      priceAmount: provider.priceMin,
-      priceUnit: provider.priceUnit,
+      priceAmount: provider.priceMin ?? 0,
       availability,
       status: 'ACTIVE' as const,
       categoryId: primary.categoryId,
       specialty: [] as string[],
-      serviceAreaId: provider.serviceAreaId,
-      experience: primary.experience,
-      visitCharges: provider.visitCharges,
+      experience: primary.experience ?? 0,
+      visitCharges: provider.visitCharges ?? 0,
       providerServiceId: primary.id,
     };
     if (existing) {

@@ -16,7 +16,6 @@ import type { PrismaService } from '../../prisma/prisma.service.js';
 // controls. No real database is touched.
 function makePrismaMock() {
   return {
-    serviceArea: { findUnique: vi.fn() },
     user: {
       findUnique: vi.fn(),
       findMany: vi.fn(),
@@ -53,7 +52,21 @@ function userRow(overrides: Record<string, unknown> = {}) {
     createdAt: new Date(),
     updatedAt: new Date(),
     role: roleRow,
-    provider: { id: 'provider-1', userId: 'user-1', profilePic: '' },
+    provider: {
+      id: 'provider-1',
+      userId: 'user-1',
+      profilePic: '',
+      about: '',
+      photos: [],
+      address: 'Depalpur',
+      lat: 30.66,
+      lng: 73.65,
+      locationName: 'Depalpur',
+      visitCharges: 0,
+      priceMin: 0,
+      priceMax: 0,
+      availability: {},
+    },
     ...overrides,
   };
 }
@@ -124,15 +137,13 @@ describe('UsersService', () => {
       address: 'Depalpur main bazaar',
       lat: 30.66,
       lng: 73.65,
-      serviceAreaId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      locationName: 'Depalpur',
       visitCharges: 200,
       priceMin: 1000,
       priceMax: 3000,
-      priceUnit: 'PER_VISIT' as const,
       availability: { days: ['Mon'], hours: '9-5' },
       photos: [] as string[],
     };
-    prisma.serviceArea = { findUnique: vi.fn().mockResolvedValue({ id: listing.serviceAreaId }) } as never;
 
     const created = await service.register({
       name: 'Rafiq Ahmed',
@@ -162,7 +173,6 @@ describe('UsersService', () => {
       userRow({ name: data.name, phone: data.phone, password: data.password }),
     );
     prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
-    prisma.serviceArea = { findUnique: vi.fn().mockResolvedValue({ id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd' }) } as never;
     const providerServices = {
       validateAssignments: vi.fn().mockResolvedValue(undefined),
       createProfileRows: vi
@@ -195,11 +205,10 @@ describe('UsersService', () => {
           address: 'Depalpur',
           lat: 30.66,
           lng: 73.65,
-          serviceAreaId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+          locationName: 'Depalpur',
           visitCharges: 200,
           priceMin: 1000,
           priceMax: 3000,
-          priceUnit: 'PER_VISIT',
           photos: [],
         },
       }),
@@ -256,7 +265,9 @@ describe('UsersService', () => {
     const listing = {
       about: 'About',
       address: 'Depalpur',
-      serviceAreaId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      lat: 30.66,
+      lng: 73.65,
+      locationName: 'Depalpur',
       priceMin: 1000,
       priceMax: 3000,
     };
@@ -281,6 +292,34 @@ describe('UsersService', () => {
       }).success,
     ).toBe(false);
     expect(createUserSchema.safeParse(base).success).toBe(true);
+    // Signup location must be real: missing or 0,0 coords fail,
+    // and the removed area/price-unit fields are stripped.
+    const { lat: _lat, lng: _lng, ...noCoords } = listing;
+    expect(
+      createUserSchema.safeParse({
+        ...base,
+        serviceProfile: { assignments: [good] },
+        providerListing: noCoords,
+      }).success,
+    ).toBe(false);
+    expect(
+      createUserSchema.safeParse({
+        ...base,
+        serviceProfile: { assignments: [good] },
+        providerListing: { ...listing, lat: 0, lng: 0 },
+      }).success,
+    ).toBe(false);
+    const stripped = createUserSchema.parse({
+      ...base,
+      providerListing: {
+        ...listing,
+        serviceAreaId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+        priceUnit: 'PER_HOUR',
+      },
+    });
+    expect(stripped.providerListing).not.toHaveProperty('serviceAreaId');
+    expect(stripped.providerListing).not.toHaveProperty('priceUnit');
+    expect(stripped.providerListing?.locationName).toBe('Depalpur');
   });
 
   it('login: rejects a wrong password', async () => {

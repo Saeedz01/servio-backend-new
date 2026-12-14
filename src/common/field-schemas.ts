@@ -110,3 +110,45 @@ export const longitudeSchema = z
   .number()
   .min(-180, 'Longitude must be between -180 and 180.')
   .max(180, 'Longitude must be between -180 and 180.');
+
+// A real, usable coordinate pair: both values present, finite, in
+// range, and not (0, 0) — (0, 0) is the stored "missing" sentinel,
+// never a place a seeker or provider actually picked. Write paths
+// that carry a location (booking/job create, provider signup and
+// profile location) require this; the DTO schemas enforce it at
+// the boundary and the services re-check it so direct callers get
+// the same clear 400 instead of a stored (0, 0) row.
+export const REAL_COORDINATES_MESSAGE =
+  'A real location is required: latitude and longitude must be sent and must not be 0, 0.';
+
+export function isRealCoordinatePair(
+  lat: number | undefined | null,
+  lng: number | undefined | null,
+): boolean {
+  return (
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lng >= -180 &&
+    lng <= 180 &&
+    !(lat === 0 && lng === 0)
+  );
+}
+
+// For partial updates: coordinates may be omitted entirely, but a
+// half-pair or (0, 0) is never accepted.
+export function isValidOptionalCoordinatePair(
+  lat: number | undefined | null,
+  lng: number | undefined | null,
+): boolean {
+  if (lat === undefined && lng === undefined) return true;
+  return isRealCoordinatePair(lat, lng);
+}
+
+// The reverse-geocoded readable name saved beside the primary
+// coordinates ("" when unresolved). Optional on every write: the
+// coordinates are the source of truth, the name is display text.
+export const locationNameSchema = z.string().trim().max(200).optional();

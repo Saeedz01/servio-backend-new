@@ -7,11 +7,16 @@ import {
   Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import {
+  REAL_COORDINATES_MESSAGE,
+  isRealCoordinatePair,
+  isValidOptionalCoordinatePair,
+} from '../../common/field-schemas.js';
 import { ServioGateway } from '../../realtime/servio.gateway.js';
 import { SettingsService } from '../settings/settings.service.js';
 import { SuspensionService } from '../users/suspension.service.js';
 import type { CreateBookingDto } from './dto/create-booking.dto.js';
-import type { ListBookingsQuery } from './dto/list-bookings.dto.js';
+import type { GetBookingQuery, ListBookingsQuery } from './dto/list-bookings.dto.js';
 import type { UpdateBookingDto } from './dto/update-booking.dto.js';
 import type { BookingActionDto } from './dto/booking-action.dto.js';
 import {
@@ -33,12 +38,14 @@ const bookingInclude = {
       categoryId: true,
       lat: true,
       lng: true,
+      locationName: true,
       provider: {
         select: {
           id: true,
           userId: true,
           lat: true,
           lng: true,
+          locationName: true,
           user: { select: { id: true, name: true, phone: true } },
         },
       },
@@ -67,6 +74,11 @@ export class BookingsService {
   }
 
   async create(dto: CreateBookingDto): Promise<BookingEntity> {
+    // Real location required (DTO enforces it too; direct
+    // callers get the same clear 400, never a stored 0,0 row).
+    if (!isRealCoordinatePair(dto.lat, dto.lng)) {
+      throw new BadRequestException(REAL_COORDINATES_MESSAGE);
+    }
     const seeker = await this.prisma.user.findUnique({
       where: { id: dto.seekerId },
       include: { role: true },
@@ -132,15 +144,18 @@ export class BookingsService {
         serviceId: dto.serviceId,
         ...(dto.categoryId ? { categoryId: dto.categoryId } : {}),
         address: dto.address,
-        lat: dto.lat ?? 0,
-        lng: dto.lng ?? 0,
+        lat: dto.lat,
+        lng: dto.lng,
+        locationName: dto.locationName?.trim() ?? '',
         note: dto.note ?? '',
         neededAt: dto.neededAt,
         status: 'PENDING',
       },
       include: bookingInclude,
     });
-    const entity = toBookingEntity(row);
+    // The creating seeker is a party; the booking is locked, so
+    // both phones are masked in the response and the socket emit.
+    const entity = toBookingEntity(row, { seekerId: dto.seekerId });
     const providerUserId = row.service.provider?.userId;
     if (providerUserId) {
       this.gateway?.emitBookingRequested(row.seekerId, providerUserId, entity);
@@ -159,16 +174,24 @@ export class BookingsService {
       include: bookingInclude,
       orderBy: { createdAt: 'desc' },
     });
-    return rows.map(toBookingEntity);
+    // seekerId/providerId are both filters and caller identity:
+    // unlocked phones unmask only on rows where the claimed id
+    // is a party (see toBookingEntity). No identity = masked.
+    return rows.map((row) =>
+      toBookingEntity(row, { seekerId: query.seekerId, providerId: query.providerId }),
+    );
   }
 
-  async findOne(id: string): Promise<BookingEntity> {
+  async findOne(id: string, identity?: GetBookingQuery): Promise<BookingEntity> {
     const row = await this.prisma.booking.findUnique({ where: { id }, include: bookingInclude });
     if (!row) throw new NotFoundException(`Booking "${id}" was not found.`);
-    return toBookingEntity(row);
+    return toBookingEntity(row, identity);
   }
 
   async update(id: string, dto: UpdateBookingDto): Promise<BookingEntity> {
+    if (!isValidOptionalCoordinatePair(dto.lat, dto.lng)) {
+      throw new BadRequestException(REAL_COORDINATES_MESSAGE);
+    }
     await this.findOne(id);
     const row = await this.prisma.booking.update({
       where: { id },
@@ -178,10 +201,13 @@ export class BookingsService {
         note: dto.note,
         lat: dto.lat,
         lng: dto.lng,
+        locationName: dto.locationName?.trim(),
         neededAt: dto.neededAt,
       },
       include: bookingInclude,
     });
+    // No caller identity on this path, so phones stay masked;
+    // parties re-read with ?seekerId=/?providerId= to unmask.
     return toBookingEntity(row);
   }
 
@@ -234,7 +260,9 @@ export class BookingsService {
       });
       return accepted;
     });
-    const entity = toBookingEntity(updated);
+    // The accepting provider is a party: unlocked phones show
+    // in the response and in the emit to both parties' rooms.
+    const entity = toBookingEntity(updated, { providerId: dto.providerId });
     const providerUserId = updated.service.provider?.userId;
     if (providerUserId) {
       this.gateway?.emitBookingAccepted(updated.seekerId, providerUserId, entity);
@@ -260,7 +288,7 @@ export class BookingsService {
       data: { status: 'DECLINED' },
       include: bookingInclude,
     });
-    const entity = toBookingEntity(row);
+    const entity = toBookingEntity(row, { providerId: dto.providerId });
     const providerUserId = row.service.provider?.userId;
     if (providerUserId) {
       this.gateway?.emitBookingDeclined(row.seekerId, providerUserId, entity);

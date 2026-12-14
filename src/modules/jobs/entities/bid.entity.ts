@@ -1,4 +1,4 @@
-import type { Bid, BidStatus, PriceUnit } from '@prisma/client';
+import type { Bid, BidStatus } from '@prisma/client';
 
 /** One category assignment on the bidding provider (profile row). */
 export interface BidProviderCategory {
@@ -19,11 +19,9 @@ export interface BidProviderSummary {
   about: string;
   priceMin: number;
   priceMax: number;
-  priceUnit: PriceUnit;
   /** Experience years from the primary category assignment (0 if none). */
   experience: number;
-  serviceAreaId: string | null;
-  serviceAreaName: string | null;
+  locationName: string;
   // The provider's saved profile location (providers.lat/lng);
   // (0, 0) means missing — no distance/pin from it.
   lat: number;
@@ -54,12 +52,10 @@ type BidRow = Bid & {
     about: string;
     priceMin: number;
     priceMax: number;
-    priceUnit: PriceUnit;
-    serviceAreaId: string | null;
+    locationName?: string;
     lat?: number;
     lng?: number;
     user: { name: string };
-    serviceArea: { id: string; name: string } | null;
     providerServices: {
       categoryId: string;
       isPrimary: boolean;
@@ -101,10 +97,8 @@ export function toBidEntity(
       about: bid.provider.about ?? '',
       priceMin: bid.provider.priceMin ?? 0,
       priceMax: bid.provider.priceMax ?? 0,
-      priceUnit: bid.provider.priceUnit ?? 'PER_VISIT',
       experience: primary?.experience ?? 0,
-      serviceAreaId: bid.provider.serviceAreaId,
-      serviceAreaName: bid.provider.serviceArea?.name ?? null,
+      locationName: bid.provider.locationName ?? '',
       lat: bid.provider.lat ?? 0,
       lng: bid.provider.lng ?? 0,
       categories,

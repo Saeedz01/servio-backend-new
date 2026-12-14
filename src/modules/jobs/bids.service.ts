@@ -7,13 +7,13 @@ import type { ListBidsQuery } from './dto/list-bids.dto.js';
 import { toBidEntity, type BidEntity } from './entities/bid.entity.js';
 
 // Load listing + category profile with each bid so the seeker
-// bid-details card can show real experience, rates, area and every
-// registered category — not just the provider name/photo.
+// bid-details card can show real experience, rates, location and
+// every registered category — not just the provider name/photo.
+// No phone is loaded: bid responses never carry one.
 const bidInclude = {
   provider: {
     include: {
       user: { select: { name: true } },
-      serviceArea: { select: { id: true, name: true } },
       providerServices: {
         include: { category: { select: { id: true, name: true } } },
         orderBy: { isPrimary: 'desc' as const },

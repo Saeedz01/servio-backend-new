@@ -9,7 +9,6 @@ function makePrismaMock() {
   return {
     provider: { findUnique: vi.fn() },
     serviceCategory: { findUnique: vi.fn(), findMany: vi.fn() },
-    serviceArea: { findUnique: vi.fn(), findMany: vi.fn() },
     providerService: { findUnique: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
     service: {
       count: vi.fn(),
@@ -30,17 +29,16 @@ function serviceRow(overrides: Record<string, unknown> = {}) {
     description: '',
     imageUrl: '',
     address: '',
-    lat: 0,
-    lng: 0,
+    lat: 30.66,
+    lng: 73.65,
+    locationName: 'Depalpur',
     radiusKm: 10,
     priceAmount: 0,
-    priceUnit: 'PER_VISIT',
     availability: {},
     status: 'DRAFT',
     categoryId: 'category-1',
     providerServiceId: null,
     specialty: [],
-    serviceAreaId: 'area-1',
     experience: 0,
     visitCharges: 0,
     createdAt: new Date(),
@@ -53,7 +51,9 @@ const createDto = {
   providerId: '11111111-1111-4111-8111-111111111111',
   title: 'Fan work',
   categoryId: '22222222-2222-4222-8222-222222222222',
-  serviceAreaId: '33333333-3333-4333-8333-333333333333',
+  lat: 30.66,
+  lng: 73.65,
+  locationName: 'Depalpur',
 };
 
 describe('ServicesService', () => {
@@ -69,7 +69,6 @@ describe('ServicesService', () => {
     const prisma = makePrismaMock();
     prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
     prisma.serviceCategory.findUnique.mockResolvedValue({ id: 'category-1' });
-    prisma.serviceArea.findUnique.mockResolvedValue({ id: 'area-1' });
     prisma.service.count.mockResolvedValue(1);
     const service = new ServicesService(prisma as unknown as PrismaService);
 
@@ -80,7 +79,6 @@ describe('ServicesService', () => {
     const prisma = makePrismaMock();
     prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
     prisma.serviceCategory.findUnique.mockResolvedValue({ id: 'category-1' });
-    prisma.serviceArea.findUnique.mockResolvedValue({ id: 'area-1' });
     prisma.service.count.mockResolvedValue(3);
     const service = new ServicesService(prisma as unknown as PrismaService);
 
@@ -91,7 +89,6 @@ describe('ServicesService', () => {
     const prisma = makePrismaMock();
     prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
     prisma.serviceCategory.findUnique.mockResolvedValue({ id: 'category-1' });
-    prisma.serviceArea.findUnique.mockResolvedValue({ id: 'area-1' });
     prisma.service.count.mockResolvedValue(0);
     prisma.service.create.mockImplementation(
       async ({ data }: { data: Record<string, unknown> }) => serviceRow({ ...data }),
@@ -110,7 +107,6 @@ describe('ServicesService', () => {
     const prisma = makePrismaMock();
     prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
     prisma.serviceCategory.findUnique.mockResolvedValue({ id: 'category-1', name: 'Electrician' });
-    prisma.serviceArea.findUnique.mockResolvedValue({ id: 'area-1' });
     prisma.service.count.mockResolvedValue(0);
     prisma.service.create.mockImplementation(
       async ({ data }: { data: Record<string, unknown> }) => serviceRow({ ...data }),
@@ -135,7 +131,6 @@ describe('ServicesService', () => {
     const prisma = makePrismaMock();
     prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
     prisma.serviceCategory.findUnique.mockResolvedValue({ id: 'category-1' });
-    prisma.serviceArea.findUnique.mockResolvedValue({ id: 'area-1' });
     prisma.service.count.mockResolvedValue(0);
     prisma.service.create.mockImplementation(
       async ({ data }: { data: Record<string, unknown> }) => serviceRow({ ...data }),
@@ -184,6 +179,15 @@ describe('ServicesService', () => {
         providerServiceId: '44444444-4444-4444-8444-444444444444',
       }).success,
     ).toBe(true);
+    // Removed fields are stripped, never stored or echoed.
+    const stripped = createServiceSchema.parse({
+      ...createDto,
+      serviceAreaId: '33333333-3333-4333-8333-333333333333',
+      priceUnit: 'PER_HOUR',
+    });
+    expect(stripped).not.toHaveProperty('serviceAreaId');
+    expect(stripped).not.toHaveProperty('priceUnit');
+    expect(stripped.locationName).toBe('Depalpur');
   });
 
   it('findOne: rejects an unknown service', async () => {
@@ -194,23 +198,44 @@ describe('ServicesService', () => {
     await expect(service.findOne('missing')).rejects.toBeInstanceOf(NotFoundException);
   });
 
-  it('findOne: returns a service whose provider user is ACTIVE, with the pre-existing shape', async () => {
+  it('findOne: returns a service whose provider user is ACTIVE, with a masked provider summary', async () => {
     const prisma = makePrismaMock();
     prisma.service.findUnique.mockResolvedValue({
       ...serviceRow(),
-      provider: { user: { status: 'ACTIVE' } },
+      provider: {
+        id: 'provider-1',
+        userId: 'user-1',
+        profilePic: null,
+        lat: 30.66,
+        lng: 73.65,
+        locationName: 'Depalpur',
+        user: { id: 'user-1', name: 'Karigar', phone: '03001234567', status: 'ACTIVE' },
+      },
     });
     const service = new ServicesService(prisma as unknown as PrismaService);
 
     const found = await service.findOne('service-1');
 
     expect(found.id).toBe('service-1');
-    // The status-check join is stripped: no provider summary is
-    // added to the shape findOne returned before.
-    expect(found.provider).toBeUndefined();
+    expect(found.locationName).toBe('Depalpur');
+    // Detail carries the same provider summary as the list, with
+    // the phone ALWAYS masked (unlock surfaces are booking/job).
+    expect(found.provider).toEqual({
+      id: 'provider-1',
+      userId: 'user-1',
+      name: 'Karigar',
+      phone: 'masked',
+      status: 'ACTIVE',
+      profilePic: null,
+      lat: 30.66,
+      lng: 73.65,
+      locationName: 'Depalpur',
+    });
     const findArg = prisma.service.findUnique.mock.calls[0][0] as Record<string, unknown>;
     expect(findArg.include).toEqual({
-      provider: { include: { user: { select: { status: true } } } },
+      provider: {
+        include: { user: { select: { id: true, name: true, phone: true, status: true } } },
+      },
     });
   });
 
@@ -339,6 +364,7 @@ describe('ServicesService', () => {
           profilePic: null,
           lat: 30.66,
           lng: 73.65,
+          locationName: 'Depalpur',
           user: { id: 'user-1', name: 'Karigar', phone: '03001234567', status: 'ACTIVE' },
         },
       }),
@@ -351,12 +377,14 @@ describe('ServicesService', () => {
       id: 'provider-1',
       userId: 'user-1',
       name: 'Karigar',
-      phone: '03001234567',
+      // Always masked on service reads; reveal is booking/job only.
+      phone: 'masked',
       status: 'ACTIVE',
       profilePic: null,
       // Saved provider location, for distance/map UI.
       lat: 30.66,
       lng: 73.65,
+      locationName: 'Depalpur',
     });
     const findArg = prisma.service.findMany.mock.calls[0][0] as Record<string, unknown>;
     expect(findArg.include).toEqual({
@@ -386,7 +414,7 @@ describe('ServicesService', () => {
     const found = await service.findAll({});
 
     expect(found[0].provider?.status).toBe('SUSPENDED');
-    expect(found[0].provider?.phone).toBe('03001234567');
+    expect(found[0].provider?.phone).toBe('masked');
   });
 
   it('findAll: attaches every provider_services assignment (primary + secondary) as categories', async () => {
@@ -444,7 +472,15 @@ describe('ServicesService', () => {
       serviceRow({
         providerId: 'provider-1',
         categoryId: 'cat-electrician',
-        provider: { user: { status: 'ACTIVE' } },
+        provider: {
+          id: 'provider-1',
+          userId: 'user-1',
+          profilePic: null,
+          lat: 30.66,
+          lng: 73.65,
+          locationName: 'Depalpur',
+          user: { id: 'user-1', name: 'Karigar', phone: '03001234567', status: 'ACTIVE' },
+        },
       }),
     );
     prisma.providerService.findMany.mockResolvedValue([
@@ -469,6 +505,7 @@ describe('ServicesService', () => {
       { categoryId: 'cat-electrician', isPrimary: true, subcategoryIds: [] },
       { categoryId: 'cat-plumber', isPrimary: false, subcategoryIds: ['sub-2'] },
     ]);
-    expect(found.provider).toBeUndefined();
+    expect(found.provider?.phone).toBe('masked');
+    expect(found.provider?.locationName).toBe('Depalpur');
   });
 });

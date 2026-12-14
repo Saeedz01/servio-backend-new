@@ -22,6 +22,7 @@ export interface JobEntity {
   address: string;
   latitude: number;
   longitude: number;
+  locationName: string;
   status: JobStatus;
   requestedAt: Date;
   createdAt: Date;
@@ -48,6 +49,7 @@ export function toJobEntity(job: JobRow): JobEntity {
     address: job.address,
     latitude: job.latitude,
     longitude: job.longitude,
+    locationName: job.locationName ?? '',
     status: job.status,
     requestedAt: job.requestedAt,
     createdAt: job.createdAt,

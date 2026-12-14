@@ -18,7 +18,6 @@ function makePrismaMock() {
     provider: { findUnique: vi.fn(), update: vi.fn() },
     serviceCategory: { findMany: vi.fn(), findUnique: vi.fn() },
     serviceSubcategory: { findMany: vi.fn(), findUnique: vi.fn() },
-    serviceArea: { findMany: vi.fn(), findUnique: vi.fn() },
     providerService: {
       findMany: vi.fn(),
       findUnique: vi.fn(),
@@ -69,22 +68,6 @@ const SUB_TAP = '99999999-9999-4999-8999-999999999999';
 const SUB_DOOR = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const SUB_UNKNOWN = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const SUB_FIXING = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
-const AREA_DEP = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
-
-const primaryListing = {
-  description: 'Fan, wiring, UPS.',
-  serviceAreaId: AREA_DEP,
-  experience: 5,
-  priceAmount: 1500,
-  visitCharges: 200,
-  address: 'Depalpur',
-  lat: 30.66,
-  lng: 73.65,
-  priceUnit: 'PER_VISIT' as const,
-  availability: { days: ['Mon'], hours: '9-5' },
-  photos: [] as string[],
-  imageUrl: '',
-};
 
 function categoryRows() {
   return [
@@ -125,7 +108,6 @@ function wireReferences(prisma: ReturnType<typeof makePrismaMock>) {
   prisma.serviceCategory.findMany.mockResolvedValue(categoryRows());
   prisma.serviceCategory.findUnique.mockResolvedValue({ id: CAT_ELEC, name: 'Electrician' });
   prisma.serviceSubcategory.findMany.mockResolvedValue(subcategoryRows());
-  prisma.serviceArea.findMany.mockResolvedValue([{ id: AREA_DEP, name: 'Depalpur' }]);
   prisma.provider = {
     ...(prisma as { provider?: Record<string, unknown> }).provider,
     findUnique: vi.fn().mockResolvedValue({
@@ -135,11 +117,10 @@ function wireReferences(prisma: ReturnType<typeof makePrismaMock>) {
       address: 'Depalpur',
       lat: 30.66,
       lng: 73.65,
-      serviceAreaId: AREA_DEP,
+      locationName: 'Depalpur',
       visitCharges: 200,
       priceMin: 1000,
       priceMax: 3000,
-      priceUnit: 'PER_VISIT',
       availability: { days: ['Mon'], hours: '9-5' },
     }),
   } as never;

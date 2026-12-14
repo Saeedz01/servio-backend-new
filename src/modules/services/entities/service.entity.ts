@@ -1,7 +1,14 @@
-import type { PriceUnit, Service, ServiceStatus, UserStatus } from '@prisma/client';
+import type { Service, ServiceStatus, UserStatus } from '@prisma/client';
 
-// Optional provider identity joined on list reads so seekers can map
-// ACTIVE services to a karigar without a separate providers API.
+// The value the provider phone takes on every service read
+// (list and detail): the number is revealed only through a
+// booking/job unlock after a token is spent, never here — the
+// same sentinel the booking/job mappers use.
+export const MASKED_PHONE = 'masked';
+
+// Optional provider identity joined on list/detail reads so seekers
+// can map ACTIVE services to a karigar without a separate
+// providers API. The phone is ALWAYS MASKED_PHONE here.
 export interface ServiceProviderSummary {
   id: string;
   userId: string;
@@ -15,6 +22,7 @@ export interface ServiceProviderSummary {
   // distance/map UI never has to guess which row it came from.
   lat: number;
   lng: number;
+  locationName: string;
 }
 
 // One category assignment from the provider's provider_services
@@ -42,15 +50,14 @@ export interface ServiceEntity {
   address: string;
   lat: number;
   lng: number;
+  locationName: string;
   radiusKm: number;
   priceAmount: number;
-  priceUnit: PriceUnit;
   availability: unknown;
   status: ServiceStatus;
   categoryId: string;
   providerServiceId: string | null;
   specialty: string[];
-  serviceAreaId: string;
   experience: number;
   visitCharges: number;
   createdAt: Date;
@@ -70,6 +77,7 @@ type ServiceWithOptionalProvider = Service & {
     profilePic: string | null;
     lat?: number;
     lng?: number;
+    locationName?: string;
     user: { id: string; name: string; phone: string; status: UserStatus };
   };
 };
@@ -90,15 +98,14 @@ export function toServiceEntity(
     address: service.address,
     lat: service.lat,
     lng: service.lng,
+    locationName: service.locationName ?? '',
     radiusKm: service.radiusKm,
     priceAmount: service.priceAmount,
-    priceUnit: service.priceUnit,
     availability: service.availability,
     status: service.status,
     categoryId: service.categoryId,
     providerServiceId: service.providerServiceId ?? null,
     specialty: service.specialty,
-    serviceAreaId: service.serviceAreaId,
     experience: service.experience,
     visitCharges: service.visitCharges,
     createdAt: service.createdAt,
@@ -109,11 +116,12 @@ export function toServiceEntity(
       id: service.provider.id,
       userId: service.provider.userId,
       name: service.provider.user.name,
-      phone: service.provider.user.phone,
+      phone: MASKED_PHONE,
       status: service.provider.user.status,
       profilePic: service.provider.profilePic,
       lat: service.provider.lat ?? 0,
       lng: service.provider.lng ?? 0,
+      locationName: service.provider.locationName ?? '',
     };
   }
   if (categories !== undefined) {

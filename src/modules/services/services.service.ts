@@ -38,10 +38,6 @@ export class ServicesService {
     if (!category) {
       throw new NotFoundException(`Service category "${dto.categoryId}" was not found.`);
     }
-    const area = await this.prisma.serviceArea.findUnique({ where: { id: dto.serviceAreaId } });
-    if (!area) {
-      throw new NotFoundException(`Service area "${dto.serviceAreaId}" was not found.`);
-    }
     // When a profile link is given, the linked row must exist
     // and must agree with this service: same provider, same
     // category. A mismatched link is a 400; an unknown link
@@ -64,15 +60,14 @@ export class ServicesService {
         address: dto.address ?? '',
         lat: dto.lat ?? 0,
         lng: dto.lng ?? 0,
+        locationName: dto.locationName?.trim() ?? '',
         radiusKm: dto.radiusKm ?? 10,
         priceAmount: dto.priceAmount ?? 0,
-        priceUnit: dto.priceUnit ?? 'PER_VISIT',
         availability: (dto.availability ?? {}) as Prisma.InputJsonValue,
         status: dto.status ?? 'DRAFT',
         categoryId: dto.categoryId,
         providerServiceId: dto.providerServiceId ?? null,
         specialty: dto.specialty ?? [],
-        serviceAreaId: dto.serviceAreaId,
         experience: dto.experience ?? 0,
         visitCharges: dto.visitCharges ?? 0,
       },
@@ -83,9 +78,9 @@ export class ServicesService {
   // Seeker-facing list: services of suspended providers are
   // invisible here. The relation filter excludes every service
   // whose provider's linked user is not ACTIVE, on top of the
-  // caller's own filters — the provider phone in the joined
-  // provider summary is left exactly as it is (masking it is an
-  // open decision for Saeed; see the batch report). Each row
+  // caller's own filters. The provider phone in the joined
+  // summary is ALWAYS masked (see service.entity.ts): numbers
+  // are revealed only through a booking/job token unlock. Each row
   // also carries the provider's full category assignments from
   // provider_services (primary + secondaries), so discovery
   // counts and the request dropdown can offer secondary
@@ -97,7 +92,6 @@ export class ServicesService {
         providerId: query.providerId,
         categoryId: query.categoryId,
         providerServiceId: query.providerServiceId,
-        serviceAreaId: query.serviceAreaId,
         status: query.status,
         provider: { is: { user: { is: { status: 'ACTIVE' } } } },
       },
@@ -153,22 +147,26 @@ export class ServicesService {
 
   // Seeker-facing read: a service whose provider's linked user is
   // not ACTIVE reads as not found (the same 404 shape as a missing
-  // service). The provider user is joined for the status check
-  // only and is stripped before the entity is built, so the
-  // returned shape is unchanged from before (no provider summary
-  // is added here, and the phone handling is untouched). The
-  // provider's category assignments are attached, as on the list.
+  // service). The provider summary is attached exactly as on the
+  // list — name, saved location + locationName, and the phone
+  // ALWAYS masked — and the provider's category assignments are
+  // attached, as on the list.
   async findOne(id: string): Promise<ServiceEntity> {
     const service = await this.prisma.service.findUnique({
       where: { id },
-      include: { provider: { include: { user: { select: { status: true } } } } },
+      include: {
+        provider: {
+          include: {
+            user: { select: { id: true, name: true, phone: true, status: true } },
+          },
+        },
+      },
     });
     if (!service || service.provider.user.status !== 'ACTIVE') {
       throw new NotFoundException(`Service "${id}" was not found.`);
     }
     const assignments = await this.assignmentsByProvider([service.providerId]);
-    const { provider: _provider, ...row } = service;
-    return toServiceEntity(row, assignments.get(service.providerId) ?? []);
+    return toServiceEntity(service, assignments.get(service.providerId) ?? []);
   }
 
   // Existence check for update/remove, without the seeker-visibility
@@ -193,12 +191,6 @@ export class ServicesService {
         throw new NotFoundException(`Service category "${dto.categoryId}" was not found.`);
       }
     }
-    if (dto.serviceAreaId) {
-      const area = await this.prisma.serviceArea.findUnique({ where: { id: dto.serviceAreaId } });
-      if (!area) {
-        throw new NotFoundException(`Service area "${dto.serviceAreaId}" was not found.`);
-      }
-    }
     // The final link and category must still agree: changing
     // the category while a profile link exists, or changing
     // the link to a row of another provider or category, is
@@ -208,8 +200,11 @@ export class ServicesService {
     if (finalLinkId) {
       await this.assertProviderServiceLink(finalLinkId, existing.providerId, finalCategoryId);
     }
-    const { availability, title, providerServiceId, ...rest } = dto;
+    const { availability, title, providerServiceId, locationName, ...rest } = dto;
     const data: Prisma.ServiceUpdateInput = { ...rest };
+    if (locationName !== undefined) {
+      data.locationName = locationName.trim();
+    }
     if (availability !== undefined) {
       data.availability = availability as Prisma.InputJsonValue;
     }
@@ -270,8 +265,9 @@ export class ServicesService {
     return service;
   }
 
-  // Read-only catalog data. Categories and areas have no module of
-  // their own; they are served from here.
+  // Read-only catalog data. Categories have no module of their
+  // own; they are served from here. (The service-area catalog is
+  // gone: location is coordinates + locationName.)
   async findAllCategories() {
     return this.prisma.serviceCategory.findMany({ orderBy: { name: 'asc' } });
   }
@@ -284,15 +280,4 @@ export class ServicesService {
     return category;
   }
 
-  async findAllAreas() {
-    return this.prisma.serviceArea.findMany({ orderBy: { name: 'asc' } });
-  }
-
-  async findOneArea(id: string) {
-    const area = await this.prisma.serviceArea.findUnique({ where: { id } });
-    if (!area) {
-      throw new NotFoundException(`Service area "${id}" was not found.`);
-    }
-    return area;
-  }
 }
