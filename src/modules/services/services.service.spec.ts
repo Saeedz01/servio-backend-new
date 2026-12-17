@@ -10,6 +10,7 @@ function makePrismaMock() {
     provider: { findUnique: vi.fn() },
     serviceCategory: { findUnique: vi.fn(), findMany: vi.fn() },
     providerService: { findUnique: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
+    serviceSubcategory: { findMany: vi.fn().mockResolvedValue([]) },
     service: {
       count: vi.fn(),
       create: vi.fn(),
@@ -438,16 +439,20 @@ describe('ServicesService', () => {
       },
       { providerId: 'provider-2', categoryId: 'cat-plumber', isPrimary: true, subcategoryIds: [] },
     ]);
+    prisma.serviceSubcategory.findMany.mockResolvedValue([
+      { id: 'sub-1', name: 'Fan lagwana' },
+      { id: 'sub-2', name: 'Tap repair' },
+    ]);
     const service = new ServicesService(prisma as unknown as PrismaService);
 
     const found = await service.findAll({ status: 'ACTIVE' });
 
     expect(found[0].categories).toEqual([
-      { categoryId: 'cat-electrician', isPrimary: true, subcategoryIds: ['sub-1'] },
-      { categoryId: 'cat-plumber', isPrimary: false, subcategoryIds: ['sub-2', 'sub-3'] },
+      { categoryId: 'cat-electrician', isPrimary: true, subcategoryIds: ['sub-1'], subcategoryNames: ['Fan lagwana'] },
+      { categoryId: 'cat-plumber', isPrimary: false, subcategoryIds: ['sub-2', 'sub-3'], subcategoryNames: ['Tap repair'] },
     ]);
     expect(found[1].categories).toEqual([
-      { categoryId: 'cat-plumber', isPrimary: true, subcategoryIds: [] },
+      { categoryId: 'cat-plumber', isPrimary: true, subcategoryIds: [], subcategoryNames: [] },
     ]);
     // One grouped read for both providers, not one per row.
     expect(prisma.providerService.findMany).toHaveBeenCalledTimes(1);
@@ -502,8 +507,8 @@ describe('ServicesService', () => {
     const found = await service.findOne('service-1');
 
     expect(found.categories).toEqual([
-      { categoryId: 'cat-electrician', isPrimary: true, subcategoryIds: [] },
-      { categoryId: 'cat-plumber', isPrimary: false, subcategoryIds: ['sub-2'] },
+      { categoryId: 'cat-electrician', isPrimary: true, subcategoryIds: [], subcategoryNames: [] },
+      { categoryId: 'cat-plumber', isPrimary: false, subcategoryIds: ['sub-2'], subcategoryNames: [] },
     ]);
     expect(found.provider?.phone).toBe('masked');
     expect(found.provider?.locationName).toBe('Depalpur');

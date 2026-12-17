@@ -35,6 +35,9 @@ export interface ServiceCategoryAssignment {
   categoryId: string;
   isPrimary: boolean;
   subcategoryIds: string[];
+  // Display names for subcategoryIds (same order, unknown ids
+  // dropped), so seeker chips/search never need a second request.
+  subcategoryNames: string[];
 }
 
 // What the API returns for a service: the database row, with the

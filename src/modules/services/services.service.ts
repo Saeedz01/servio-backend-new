@@ -133,12 +133,29 @@ export class ServicesService {
       },
       orderBy: [{ isPrimary: 'desc' }, { categoryId: 'asc' }],
     });
+    // Resolve subcategory display names in one grouped read (the
+    // bid payload carries the same names): seeker service chips
+    // and search read them straight off this response.
+    const subcategoryIds = [
+      ...new Set(rows.flatMap((row) => row.subcategoryIds)),
+    ];
+    const namesById = new Map<string, string>();
+    if (subcategoryIds.length > 0) {
+      const subcategories = await this.prisma.serviceSubcategory.findMany({
+        where: { id: { in: subcategoryIds } },
+        select: { id: true, name: true },
+      });
+      for (const sub of subcategories) namesById.set(sub.id, sub.name);
+    }
     for (const row of rows) {
       const list = grouped.get(row.providerId) ?? [];
       list.push({
         categoryId: row.categoryId,
         isPrimary: row.isPrimary,
         subcategoryIds: [...row.subcategoryIds],
+        subcategoryNames: row.subcategoryIds
+          .map((id) => namesById.get(id))
+          .filter((name): name is string => !!name),
       });
       grouped.set(row.providerId, list);
     }
