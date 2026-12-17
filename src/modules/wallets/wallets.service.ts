@@ -5,6 +5,8 @@ import {
   MONTHLY_PROVIDER_COINS,
   toProviderTokenWalletEntity,
   type ProviderTokenWalletEntity,
+  type WalletHistoryEntity,
+  type WalletHistoryEntry,
 } from './entities/provider-token-wallet.entity.js';
 
 function sameCalendarMonth(a: Date, b: Date): boolean {
@@ -65,6 +67,66 @@ export class WalletsService {
       data: { balance: MONTHLY_PROVIDER_COINS },
     });
     return { updated: result.count };
+  }
+
+  /**
+   * Coin history derived from the records each charge already
+   * writes — there is no ledger table and no migration: wallet
+   * creation (+40 starter), every booking whose contact was
+   * unlocked (-1, any later status), and every charged
+   * contact_reveals row (job reveal or bid award, -tokensCharged).
+   * Newest first; the starter row is oldest so it lands last.
+   * Movements that left no record (monthly refill reset, an
+   * expired reveal row refreshed over its first charge, a bare
+   * spend call) surface as unrecordedDifference, never silently.
+   */
+  async historyForProvider(providerId: string): Promise<WalletHistoryEntity> {
+    const wallet = await this.getOrEnsureForProvider(providerId);
+    const [bookings, reveals] = await Promise.all([
+      this.prisma.booking.findMany({
+        where: { contactUnlocked: true, service: { is: { providerId } } },
+        include: { service: { select: { title: true } } },
+        orderBy: { updatedAt: 'desc' },
+      }),
+      this.prisma.contactReveal.findMany({
+        where: { providerId, tokensCharged: { gt: 0 } },
+        include: {
+          job: { select: { title: true } },
+          seeker: { select: { name: true } },
+        },
+        orderBy: { updatedAt: 'desc' },
+      }),
+    ]);
+    const entries: WalletHistoryEntry[] = [
+      {
+        id: `starter-${wallet.id}`,
+        kind: 'starter' as const,
+        amount: MONTHLY_PROVIDER_COINS,
+        at: wallet.createdAt,
+      },
+      ...bookings.map((b): WalletHistoryEntry => ({
+        id: `booking-${b.id}`,
+        kind: 'booking_unlock',
+        amount: -CONTACT_UNLOCK_TOKEN_COST,
+        at: b.updatedAt,
+        serviceTitle: b.service?.title || undefined,
+      })),
+      ...reveals.map((r): WalletHistoryEntry => ({
+        id: `reveal-${r.id}`,
+        kind: r.jobId ? 'contact_reveal' : 'job_award',
+        amount: -r.tokensCharged,
+        at: r.updatedAt,
+        jobTitle: r.job?.title || undefined,
+        seekerName: r.seeker?.name || undefined,
+      })),
+    ].sort((a, b) => b.at.getTime() - a.at.getTime() || (a.kind === 'starter' ? 1 : -1));
+    const sum = entries.reduce((total, e) => total + e.amount, 0);
+    return {
+      providerId,
+      balance: wallet.balance,
+      entries,
+      unrecordedDifference: wallet.balance - sum,
+    };
   }
 
   async findAll(): Promise<ProviderTokenWalletEntity[]> {

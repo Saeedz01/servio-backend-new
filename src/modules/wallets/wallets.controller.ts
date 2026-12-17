@@ -20,6 +20,12 @@ export class WalletsController {
     return this.walletsService.getOrEnsureForProvider(providerId);
   }
 
+  /** Derived coin history (starter, booking unlocks, reveals/awards). */
+  @Get('provider/:providerId/history')
+  history(@Param('providerId') providerId: string) {
+    return this.walletsService.historyForProvider(providerId);
+  }
+
   /** Deduct the contact-unlock price: always exactly 1 coin. Body { amount?: number } is accepted for compatibility and ignored. */
   @Post('provider/:providerId/spend')
   spend(
