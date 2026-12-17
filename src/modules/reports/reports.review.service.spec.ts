@@ -405,4 +405,36 @@ describe('ReportsService review', () => {
     expect(prisma.$transaction).not.toHaveBeenCalled();
     expect(prisma.userReport.update).not.toHaveBeenCalled();
   });
+
+  it('findAll: My reports never errors for a known user — seeker gets [], provider user id resolves', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockImplementation(userLookupMock());
+    prisma.userReport.count.mockResolvedValue(0);
+    const service = makeService(prisma);
+
+    // Seeker passes their user id: no provider row, no reports, 200 [].
+    prisma.provider.findUnique.mockResolvedValue(null);
+    await expect(service.findAll({ reporterId: SEEKER_ID })).resolves.toEqual([]);
+    expect(prisma.userReport.findMany).not.toHaveBeenCalled();
+
+    // Provider passes their USER id instead of the provider-row id:
+    // resolved to the provider row and filtered by it.
+    prisma.provider.findUnique.mockImplementation(
+      async ({ where }: { where: { id?: string; userId?: string } }) =>
+        where.userId === PROVIDER_USER_ID ? { id: PROVIDER_ID } : null,
+    );
+    prisma.userReport.findMany.mockResolvedValue([detailRow()]);
+    const items = await service.findAll({ reporterId: PROVIDER_USER_ID });
+    expect(items).toHaveLength(1);
+    expect(prisma.userReport.findMany).toHaveBeenCalledWith({
+      where: { reporterId: PROVIDER_ID, status: undefined },
+      include: expect.anything(),
+      orderBy: { createdAt: 'desc' },
+    });
+
+    // Provider with no reports yet: empty list, not an error.
+    prisma.provider.findUnique.mockResolvedValue({ id: PROVIDER_ID });
+    prisma.userReport.findMany.mockResolvedValue([]);
+    await expect(service.findAll({ reporterId: PROVIDER_ID })).resolves.toEqual([]);
+  });
 });

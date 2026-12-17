@@ -821,4 +821,31 @@ describe('UsersService', () => {
       ForbiddenException,
     );
   });
+
+  it('findAll: carries the real coinBalance for providers, null for seekers/no wallet', async () => {
+    const prisma = makePrismaMock();
+    const providerRow = userRow();
+    (providerRow.provider as Record<string, unknown>).tokenWallet = { balance: 37 };
+    const seekerRow = userRow({
+      id: 'user-2',
+      role: { id: 'role-seeker', role: 'seeker', status: 'ACTIVE' },
+      provider: null,
+    });
+    const noWalletRow = userRow({ id: 'user-3' });
+    (noWalletRow.provider as Record<string, unknown>).tokenWallet = null;
+    prisma.user.findMany.mockResolvedValue([providerRow, seekerRow, noWalletRow]);
+    const service = new UsersService(prisma as unknown as PrismaService);
+
+    const users = await service.findAll();
+
+    expect(users.map((u) => u.coinBalance)).toEqual([37, null, null]);
+    expect(users[0].phone).toBe('masked');
+    expect(prisma.user.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        include: expect.objectContaining({
+          provider: { include: { tokenWallet: { select: { balance: true } } } },
+        }),
+      }),
+    );
+  });
 });

@@ -16,11 +16,12 @@ import { toMessageEntity, type MessageEntity } from './entities/message.entity.j
 // can tell a suspended seeker from the provider without a second
 // read; the entity mapper ignores the extra fields.
 const conversationInclude = {
-  booking: { select: { id: true, status: true, contactUnlocked: true } },
+  booking: { select: { id: true, status: true, contactUnlocked: true, contactExpiresAt: true } },
   seeker: {
     select: {
       id: true,
       name: true,
+      phone: true,
       suspendedUntil: true,
       lastStrikeResetAt: true,
       role: { select: { role: true } },
@@ -30,7 +31,7 @@ const conversationInclude = {
     select: {
       id: true,
       userId: true,
-      user: { select: { id: true, name: true } },
+      user: { select: { id: true, name: true, phone: true } },
     },
   },
 } as const;
@@ -74,7 +75,32 @@ export class MessagesService {
       },
       orderBy: { updatedAt: 'desc' },
     });
-    return rows.map((row) => toConversationEntity(row, query.userId));
+    // Job conversations carry no booking unlock flag: their
+    // contact visibility lives on the pair's ContactReveal row
+    // (created/charged by the award). Load those rows in one
+    // query so otherParty.phone shows only while the award
+    // reveal is still active — never before unlock, never after
+    // the visibility window ends.
+    const jobRows = rows.filter((row) => !row.booking && row.jobId);
+    const activePairs = new Set<string>();
+    if (jobRows.length > 0) {
+      const reveals = await this.prisma.contactReveal.findMany({
+        where: {
+          OR: jobRows.map((row) => ({ seekerId: row.seekerId, providerId: row.providerId })),
+        },
+        select: { seekerId: true, providerId: true, expiresAt: true },
+      });
+      for (const reveal of reveals) {
+        if (reveal.expiresAt === null || reveal.expiresAt.getTime() > Date.now()) {
+          activePairs.add(`${reveal.seekerId}:${reveal.providerId}`);
+        }
+      }
+    }
+    return rows.map((row) =>
+      toConversationEntity(row, query.userId, {
+        contactActive: activePairs.has(`${row.seekerId}:${row.providerId}`),
+      }),
+    );
   }
 
   async findMessages(id: string, query: ListMessagesQuery): Promise<MessageEntity[]> {

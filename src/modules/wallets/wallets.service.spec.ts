@@ -83,35 +83,47 @@ describe('WalletsService', () => {
     });
   });
 
-  it('spend: deducts coins from the wallet balance', async () => {
+  it('spend: charges exactly 1 coin even when a larger amount is requested', async () => {
     const prisma = makePrismaMock();
     prisma.provider.findUnique.mockResolvedValue(provider);
-    prisma.providerTokenWallet.findUnique.mockResolvedValue(walletRow({ balance: 40 }));
-    prisma.providerTokenWallet.update.mockResolvedValue(walletRow({ balance: 35 }));
+    prisma.providerTokenWallet.findUnique
+      .mockResolvedValueOnce(walletRow({ balance: 40 }))
+      .mockResolvedValueOnce(walletRow({ balance: 39 }));
+    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 1 });
     const service = new WalletsService(prisma as unknown as PrismaService);
 
-    const next = await service.spend('provider-1', 5);
+    // A stale client/settings value of 5 or 10 must never be charged.
+    const next = await service.spend('provider-1', 10);
 
-    expect(next.balance).toBe(35);
-    expect(prisma.providerTokenWallet.update).toHaveBeenCalledWith({
-      where: { id: 'wallet-1' },
-      data: { balance: 35 },
+    expect(next.balance).toBe(39);
+    expect(prisma.providerTokenWallet.updateMany).toHaveBeenCalledWith({
+      where: { providerId: 'provider-1', balance: { gte: 1 } },
+      data: { balance: { decrement: 1 } },
     });
+    expect(prisma.providerTokenWallet.update).not.toHaveBeenCalled();
   });
 
   it('spend: with no amount, deducts exactly 1 coin, the unlock cost', async () => {
     const prisma = makePrismaMock();
     prisma.provider.findUnique.mockResolvedValue(provider);
-    prisma.providerTokenWallet.findUnique.mockResolvedValue(walletRow({ balance: 40 }));
-    prisma.providerTokenWallet.update.mockResolvedValue(walletRow({ balance: 39 }));
+    prisma.providerTokenWallet.findUnique
+      .mockResolvedValueOnce(walletRow({ balance: 40 }))
+      .mockResolvedValueOnce(walletRow({ balance: 39 }));
+    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 1 });
     const service = new WalletsService(prisma as unknown as PrismaService);
 
     const next = await service.spend('provider-1');
 
     expect(next.balance).toBe(39);
-    expect(prisma.providerTokenWallet.update).toHaveBeenCalledWith({
-      where: { id: 'wallet-1' },
-      data: { balance: 39 },
-    });
+  });
+
+  it('spend: an empty wallet is refused and nothing is deducted', async () => {
+    const prisma = makePrismaMock();
+    prisma.provider.findUnique.mockResolvedValue(provider);
+    prisma.providerTokenWallet.findUnique.mockResolvedValue(walletRow({ balance: 0 }));
+    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 0 });
+    const service = new WalletsService(prisma as unknown as PrismaService);
+
+    await expect(service.spend('provider-1', 5)).rejects.toThrow('Insufficient coins. Need 1, have 0.');
   });
 });

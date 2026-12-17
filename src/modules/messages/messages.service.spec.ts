@@ -10,6 +10,7 @@ function makePrismaMock() {
     user: { findUnique: vi.fn(), update: vi.fn() },
     provider: { findUnique: vi.fn() },
     conversation: { findMany: vi.fn(), findUnique: vi.fn() },
+    contactReveal: { findMany: vi.fn() },
     message: { findMany: vi.fn(), create: vi.fn(), updateMany: vi.fn() },
     userReport: { count: vi.fn().mockResolvedValue(0) },
     suspensionHistory: { create: vi.fn() },
@@ -35,6 +36,7 @@ function conversationRow(overrides: Record<string, unknown> = {}) {
     seeker: {
       id: 'seeker-1',
       name: 'Ayesha',
+      phone: '0300-1111111',
       suspendedUntil: null,
       lastStrikeResetAt: null,
       role: { role: 'seeker' },
@@ -42,7 +44,7 @@ function conversationRow(overrides: Record<string, unknown> = {}) {
     provider: {
       id: 'provider-1',
       userId: 'provider-user-1',
-      user: { id: 'provider-user-1', name: 'Rafiq Ahmed' },
+      user: { id: 'provider-user-1', name: 'Rafiq Ahmed', phone: '0300-2222222' },
     },
     messages: [],
     ...overrides,
@@ -76,14 +78,14 @@ describe('MessagesService', () => {
     const asSeeker = await service.findAll({ userId: 'seeker-1' });
 
     expect(asSeeker).toHaveLength(1);
-    expect(asSeeker[0].otherParty).toEqual({ id: 'provider-user-1', name: 'Rafiq Ahmed' });
+    expect(asSeeker[0].otherParty).toEqual({ id: 'provider-user-1', name: 'Rafiq Ahmed', phone: '0300-2222222' });
     expect(asSeeker[0].lastMessage?.body).toBe('Hello');
     expect(asSeeker[0].booking?.contactUnlocked).toBe(true);
 
     prisma.user.findUnique.mockResolvedValue({ id: 'provider-user-1' });
     prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
     const asProvider = await service.findAll({ userId: 'provider-user-1' });
-    expect(asProvider[0].otherParty).toEqual({ id: 'seeker-1', name: 'Ayesha' });
+    expect(asProvider[0].otherParty).toEqual({ id: 'seeker-1', name: 'Ayesha', phone: '0300-1111111' });
   });
 
   it('findAll: rejects an unknown user', async () => {
@@ -290,5 +292,65 @@ describe('MessagesService', () => {
     await expect(
       service.markRead('conversation-1', { userId: 'stranger-1' }),
     ).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('findAll: otherParty.phone is null while locked or expired, real only while unlocked', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue({ id: 'seeker-1' });
+    prisma.provider.findUnique.mockResolvedValue(null);
+    const service = new MessagesService(prisma as unknown as PrismaService);
+
+    // Locked booking (not accepted): no number, either direction.
+    prisma.conversation.findMany.mockResolvedValue([
+      conversationRow({
+        booking: { id: 'booking-1', status: 'PENDING', contactUnlocked: false, contactExpiresAt: null },
+      }),
+    ]);
+    const locked = await service.findAll({ userId: 'seeker-1' });
+    expect(locked[0].otherParty?.phone).toBeNull();
+    expect(JSON.stringify(locked)).not.toContain('0300-2222222');
+
+    // Accepted but the visibility window has ended: hidden again.
+    prisma.conversation.findMany.mockResolvedValue([
+      conversationRow({
+        booking: {
+          id: 'booking-1',
+          status: 'ACCEPTED',
+          contactUnlocked: true,
+          contactExpiresAt: new Date(Date.now() - 1000),
+        },
+      }),
+    ]);
+    const expired = await service.findAll({ userId: 'seeker-1' });
+    expect(expired[0].otherParty?.phone).toBeNull();
+    expect(expired[0].booking?.contactExpiresAt).toBeInstanceOf(Date);
+  });
+
+  it('findAll: a job conversation shows the phone only while the award reveal is active', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue({ id: 'provider-user-1' });
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1' });
+    prisma.conversation.findMany.mockResolvedValue([
+      conversationRow({ bookingId: null, jobId: 'job-1', booking: null }),
+    ]);
+    const service = new MessagesService(prisma as unknown as PrismaService);
+
+    prisma.contactReveal.findMany.mockResolvedValue([
+      { seekerId: 'seeker-1', providerId: 'provider-1', expiresAt: new Date(Date.now() + 60_000) },
+    ]);
+    const active = await service.findAll({ userId: 'provider-user-1' });
+    expect(active[0].otherParty).toEqual({ id: 'seeker-1', name: 'Ayesha', phone: '0300-1111111' });
+
+    prisma.contactReveal.findMany.mockResolvedValue([
+      { seekerId: 'seeker-1', providerId: 'provider-1', expiresAt: new Date(Date.now() - 1000) },
+    ]);
+    const expired = await service.findAll({ userId: 'provider-user-1' });
+    expect(expired[0].otherParty?.phone).toBeNull();
+
+    // No reveal row at all (never unlocked): still hidden.
+    prisma.contactReveal.findMany.mockResolvedValue([]);
+    const none = await service.findAll({ userId: 'provider-user-1' });
+    expect(none[0].otherParty?.phone).toBeNull();
+    expect(JSON.stringify(none)).not.toContain('0300-1111111');
   });
 });

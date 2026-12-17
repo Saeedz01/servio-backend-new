@@ -359,6 +359,7 @@ describe('JobsService', () => {
     });
     prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1', userId: 'user-provider-1' });
     prisma.contactReveal.findUnique.mockResolvedValue(null);
+    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 1 });
     prisma.conversation.findUnique.mockResolvedValue(null);
     prisma.job.update.mockResolvedValue(jobRow({ status: 'AWARDED' }));
     prisma.bid.update.mockResolvedValue({ id: 'bid-1', status: 'ACCEPTED' });
@@ -379,7 +380,7 @@ describe('JobsService', () => {
     });
   });
 
-  it('award: unlocks the contact for free, creates the job conversation, and emits job.awarded', async () => {
+  it('award: charges exactly 1 coin for the contact unlock, creates the job conversation, and emits job.awarded', async () => {
     const prisma = makePrismaMock();
     const gateway = { emitJobAwarded: vi.fn() };
     prisma.job.findUnique.mockResolvedValue(jobRow());
@@ -391,7 +392,8 @@ describe('JobsService', () => {
     });
     prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1', userId: 'user-provider-1' });
     prisma.contactReveal.findUnique.mockResolvedValue(null);
-    prisma.contactReveal.create.mockResolvedValue(revealRow({ jobId: null, tokensCharged: 0 }));
+    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 1 });
+    prisma.contactReveal.create.mockResolvedValue(revealRow({ jobId: null, tokensCharged: 1 }));
     prisma.conversation.findUnique.mockResolvedValue(null);
     prisma.conversation.create.mockResolvedValue({ id: 'conversation-1', jobId: 'job-1' });
     prisma.job.update.mockResolvedValue(jobRow({ status: 'AWARDED' }));
@@ -406,19 +408,23 @@ describe('JobsService', () => {
     const awarded = await service.award('job-1', { bidId: 'bid-1' });
 
     expect(awarded.status).toBe('AWARDED');
-    // Free unlock: a ContactReveal row for the pair, no wallet touch,
-    // and a NULL jobId so it consumes no per-job cap slot. Phone
-    // visibility ends at the configured contactVisibilityDays.
+    // 1-coin unlock: the awarded provider is charged exactly 1,
+    // a ContactReveal row records it, and a NULL jobId means it
+    // consumes no per-job cap slot. Phone visibility ends at the
+    // configured contactVisibilityDays.
+    expect(prisma.providerTokenWallet.updateMany).toHaveBeenCalledWith({
+      where: { providerId: 'provider-1', balance: { gte: 1 } },
+      data: { balance: { decrement: 1 } },
+    });
     expect(prisma.contactReveal.create).toHaveBeenCalledWith({
       data: {
         providerId: 'provider-1',
         seekerId: 'user-1',
         jobId: null,
-        tokensCharged: 0,
+        tokensCharged: 1,
         expiresAt: expect.any(Date),
       },
     });
-    expect(prisma.providerTokenWallet.updateMany).not.toHaveBeenCalled();
     expect(prisma.conversation.create).toHaveBeenCalledWith({
       data: { bookingId: null, jobId: 'job-1', seekerId: 'user-1', providerId: 'provider-1' },
     });
@@ -456,6 +462,60 @@ describe('JobsService', () => {
     expect(prisma.conversation.create).not.toHaveBeenCalled();
     expect(prisma.providerTokenWallet.updateMany).not.toHaveBeenCalled();
     expect(gateway.emitJobAwarded).toHaveBeenCalledTimes(1);
+  });
+
+  it('award: an expired pair reveal is charged 1 coin again and refreshed in place', async () => {
+    const prisma = makePrismaMock();
+    prisma.job.findUnique.mockResolvedValue(jobRow());
+    prisma.bid.findUnique.mockResolvedValue({
+      id: 'bid-1', jobId: 'job-1', providerId: 'provider-1', status: 'PENDING',
+    });
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1', userId: 'user-provider-1' });
+    prisma.contactReveal.findUnique.mockResolvedValue(
+      revealRow({ expiresAt: new Date(Date.now() - 1000) }),
+    );
+    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 1 });
+    prisma.conversation.findUnique.mockResolvedValue(null);
+    prisma.job.update.mockResolvedValue(jobRow({ status: 'AWARDED' }));
+    prisma.bid.update.mockResolvedValue({ id: 'bid-1', status: 'ACCEPTED' });
+    prisma.bid.updateMany.mockResolvedValue({ count: 0 });
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = new JobsService(prisma as unknown as PrismaService);
+
+    await service.award('job-1', { bidId: 'bid-1' });
+
+    expect(prisma.providerTokenWallet.updateMany).toHaveBeenCalledWith({
+      where: { providerId: 'provider-1', balance: { gte: 1 } },
+      data: { balance: { decrement: 1 } },
+    });
+    expect(prisma.contactReveal.update).toHaveBeenCalledWith({
+      where: { seekerId_providerId: { seekerId: 'user-1', providerId: 'provider-1' } },
+      data: { expiresAt: expect.any(Date), jobId: null, tokensCharged: 1 },
+    });
+    expect(prisma.contactReveal.create).not.toHaveBeenCalled();
+  });
+
+  it('award: a provider with no coins fails the award with nothing changed', async () => {
+    const prisma = makePrismaMock();
+    const gateway = { emitJobAwarded: vi.fn() };
+    prisma.job.findUnique.mockResolvedValue(jobRow());
+    prisma.bid.findUnique.mockResolvedValue({
+      id: 'bid-1', jobId: 'job-1', providerId: 'provider-1', status: 'PENDING',
+    });
+    prisma.provider.findUnique.mockResolvedValue({ id: 'provider-1', userId: 'user-provider-1' });
+    prisma.contactReveal.findUnique.mockResolvedValue(null);
+    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 0 });
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = new JobsService(prisma as unknown as PrismaService, gateway as never);
+
+    await expect(service.award('job-1', { bidId: 'bid-1' })).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    expect(prisma.job.update).not.toHaveBeenCalled();
+    expect(prisma.bid.update).not.toHaveBeenCalled();
+    expect(prisma.contactReveal.create).not.toHaveBeenCalled();
+    expect(prisma.conversation.create).not.toHaveBeenCalled();
+    expect(gateway.emitJobAwarded).not.toHaveBeenCalled();
   });
 
   it('award: rejects invalid states with zero side effects — no unlock, no conversation, no emit', async () => {
@@ -911,7 +971,7 @@ describe('JobsService', () => {
     expect(prisma.providerTokenWallet.updateMany).not.toHaveBeenCalled();
   });
 
-  it('award: an existing expired reveal row is left untouched, and a settings change never rewrites it', async () => {
+  it('award: an existing expired reveal row is re-charged 1 coin and refreshed, never duplicated', async () => {
     const prisma = makePrismaMock();
     const gateway = { emitJobAwarded: vi.fn() };
     prisma.job.findUnique.mockResolvedValue(jobRow());
@@ -925,6 +985,7 @@ describe('JobsService', () => {
     prisma.contactReveal.findUnique.mockResolvedValue(
       revealRow({ expiresAt: new Date(Date.now() - 1000) }),
     );
+    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 1 });
     prisma.conversation.findUnique.mockResolvedValue(null);
     prisma.conversation.create.mockResolvedValue({ id: 'conversation-1', jobId: 'job-1' });
     prisma.job.update.mockResolvedValue(jobRow({ status: 'AWARDED' }));
@@ -940,7 +1001,13 @@ describe('JobsService', () => {
 
     expect(awarded.status).toBe('AWARDED');
     expect(prisma.contactReveal.create).not.toHaveBeenCalled();
-    expect(prisma.contactReveal.update).not.toHaveBeenCalled();
-    expect(prisma.providerTokenWallet.updateMany).not.toHaveBeenCalled();
+    expect(prisma.contactReveal.update).toHaveBeenCalledWith({
+      where: { seekerId_providerId: { seekerId: 'user-1', providerId: 'provider-1' } },
+      data: { expiresAt: expect.any(Date), jobId: null, tokensCharged: 1 },
+    });
+    expect(prisma.providerTokenWallet.updateMany).toHaveBeenCalledWith({
+      where: { providerId: 'provider-1', balance: { gte: 1 } },
+      data: { balance: { decrement: 1 } },
+    });
   });
 });

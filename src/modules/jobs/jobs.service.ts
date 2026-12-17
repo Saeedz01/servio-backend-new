@@ -15,6 +15,7 @@ import {
 } from '../../common/field-schemas.js';
 import { ServioGateway } from '../../realtime/servio.gateway.js';
 import { SettingsService } from '../settings/settings.service.js';
+import { CONTACT_UNLOCK_TOKEN_COST } from '../../common/contact-unlock-cost.js';
 import { SuspensionService } from '../users/suspension.service.js';
 import type { CreateJobDto } from './dto/create-job.dto.js';
 import type { UpdateJobDto } from './dto/update-job.dto.js';
@@ -28,12 +29,11 @@ import {
   type ContactRevealEntity,
 } from './entities/contact-reveal.entity.js';
 
-// Tokens charged to the provider for revealing a job seeker's phone
-// number (see reveal()). Charged once per seeker–provider pair,
-// atomically, inside the reveal transaction — never with a
-// read-then-update, and never through WalletsService.spend, whose
-// balance check is not atomic.
-const REVEAL_TOKEN_COST = 1;
+// Revealing a job seeker's phone (reveal()) and awarding a bid
+// (award()) each charge the provider the shared fixed unlock
+// price, CONTACT_UNLOCK_TOKEN_COST (exactly 1 coin), once per
+// seeker–provider pair while visibility lasts, atomically inside
+// the transaction — never with a read-then-update.
 
 // Most providers whose number is revealed for one job (the demo
 // store's revealCount cap, PRD §6.5). Counts only charged reveals
@@ -280,17 +280,20 @@ export class JobsService {
   // bid on the job becomes REJECTED. The same transaction ALSO
   // unlocks the contact and opens the chat, so a failed award leaves
   // nothing behind and a successful one needs no second call:
-  //  - Contact unlock reuses the reveal mechanism: a ContactReveal
-  //    row for the seeker–provider pair, which is exactly what the
-  //    reveal endpoint's pair check looks for, so a later reveal
-  //    returns the real phone free (alreadyRevealed). It is created
-  //    only when the pair has no row yet — a pair that already paid
-  //    keeps its charged row untouched — with tokensCharged 0 and
-  //    no wallet touch, so the provider is never charged for an
-  //    award. Its jobId stays NULL, so the row consumes no slot in
-  //    the per-job reveal cap, which counts rows attributed to the
-  //    job; the pair check is global, so the unlock still holds for
-  //    this job. The pair unique constraint is the backstop.
+  //  - Contact unlock reuses the reveal mechanism and charges the
+  //    same fixed price as every unlock: exactly 1 coin from the
+  //    awarded provider, once per seeker–provider pair while
+  //    visibility lasts. A pair with an ACTIVE reveal row (already
+  //    paid, or a legacy free award row still in its window) is
+  //    charged nothing again; a pair with no row, or only an
+  //    expired one, is charged 1 coin in this transaction and the
+  //    row is created/refreshed with tokensCharged 1. If the
+  //    provider's wallet cannot cover the coin the whole award
+  //    fails with a 400 and nothing changes. The row's jobId stays
+  //    NULL, so it consumes no slot in the per-job reveal cap,
+  //    which counts rows attributed to the job; the pair check is
+  //    global, so the unlock still holds for this job. The pair
+  //    unique constraint is the backstop.
   //  - Conversation: one row with jobId set and bookingId NULL (the
   //    schema allows a booking-less conversation; jobId is unique).
   //    An existing conversation for the job is linked, never
@@ -319,6 +322,48 @@ export class JobsService {
     // award transaction runs.
     await this.gateSeeker(job.seekerId);
     const awarded = await this.prisma.$transaction(async (tx) => {
+      // Charge first, before any status write: a provider who
+      // cannot cover the 1-coin unlock fails the award with
+      // nothing changed (the transaction would roll back anyway).
+      const pairWhere = {
+        seekerId_providerId: { seekerId: job.seekerId, providerId: bid.providerId },
+      };
+      const existingReveal = await tx.contactReveal.findUnique({ where: pairWhere });
+      if (!existingReveal || !isRevealActive(existingReveal)) {
+        const spent = await tx.providerTokenWallet.updateMany({
+          where: { providerId: bid.providerId, balance: { gte: CONTACT_UNLOCK_TOKEN_COST } },
+          data: { balance: { decrement: CONTACT_UNLOCK_TOKEN_COST } },
+        });
+        if (spent.count < 1) {
+          throw new BadRequestException(
+            `Insufficient coins. Awarding a job unlocks the contact and costs ${CONTACT_UNLOCK_TOKEN_COST} token.`,
+          );
+        }
+        // Phone visibility ends at the award time plus the
+        // configured contactVisibilityDays. An expired pair row is
+        // refreshed in place (unique pair constraint); a new pair
+        // gets a fresh row. jobId stays NULL either way.
+        const settings = await this.settings.getSettings(tx);
+        const expiresAt = new Date(
+          Date.now() + settings.contactVisibilityDays * 24 * 60 * 60 * 1000,
+        );
+        if (existingReveal) {
+          await tx.contactReveal.update({
+            where: pairWhere,
+            data: { expiresAt, jobId: null, tokensCharged: CONTACT_UNLOCK_TOKEN_COST },
+          });
+        } else {
+          await tx.contactReveal.create({
+            data: {
+              providerId: bid.providerId,
+              seekerId: job.seekerId,
+              jobId: null,
+              tokensCharged: CONTACT_UNLOCK_TOKEN_COST,
+              expiresAt,
+            },
+          });
+        }
+      }
       const updated = await tx.job.update({
         where: { id },
         data: { status: 'AWARDED' },
@@ -329,30 +374,6 @@ export class JobsService {
         where: { jobId: id, status: 'PENDING', id: { not: dto.bidId } },
         data: { status: 'REJECTED' },
       });
-      const pairWhere = {
-        seekerId_providerId: { seekerId: job.seekerId, providerId: bid.providerId },
-      };
-      const existingReveal = await tx.contactReveal.findUnique({ where: pairWhere });
-      if (!existingReveal) {
-        // Free unlock, with phone visibility ending at the award
-        // time plus the configured contactVisibilityDays. An
-        // existing row — charged or free, active or expired — is
-        // left exactly as it was: after expiry the provider
-        // re-reveals through the reveal endpoint and is charged
-        // under the normal rules.
-        const settings = await this.settings.getSettings(tx);
-        await tx.contactReveal.create({
-          data: {
-            providerId: bid.providerId,
-            seekerId: job.seekerId,
-            jobId: null,
-            tokensCharged: 0,
-            expiresAt: new Date(
-              Date.now() + settings.contactVisibilityDays * 24 * 60 * 60 * 1000,
-            ),
-          },
-        });
-      }
       const existingConversation = await tx.conversation.findUnique({
         where: { jobId: id },
       });
@@ -492,12 +513,12 @@ export class JobsService {
           now.getTime() + settings.contactVisibilityDays * 24 * 60 * 60 * 1000,
         );
         const spent = await tx.providerTokenWallet.updateMany({
-          where: { providerId: dto.providerId, balance: { gte: REVEAL_TOKEN_COST } },
-          data: { balance: { decrement: REVEAL_TOKEN_COST } },
+          where: { providerId: dto.providerId, balance: { gte: CONTACT_UNLOCK_TOKEN_COST } },
+          data: { balance: { decrement: CONTACT_UNLOCK_TOKEN_COST } },
         });
         if (spent.count < 1) {
           throw new BadRequestException(
-            `Insufficient coins. Revealing a contact costs ${REVEAL_TOKEN_COST} token.`,
+            `Insufficient coins. Revealing a contact costs ${CONTACT_UNLOCK_TOKEN_COST} token.`,
           );
         }
         if (inTx) {
@@ -505,7 +526,7 @@ export class JobsService {
           // constraint), re-attributing it to this job.
           const row = await tx.contactReveal.update({
             where: pairWhere,
-            data: { expiresAt, jobId: id, tokensCharged: REVEAL_TOKEN_COST },
+            data: { expiresAt, jobId: id, tokensCharged: CONTACT_UNLOCK_TOKEN_COST },
           });
           return { row, alreadyRevealed: false };
         }
@@ -514,7 +535,7 @@ export class JobsService {
             providerId: dto.providerId,
             seekerId: job.seekerId,
             jobId: id,
-            tokensCharged: REVEAL_TOKEN_COST,
+            tokensCharged: CONTACT_UNLOCK_TOKEN_COST,
             expiresAt,
           },
         });

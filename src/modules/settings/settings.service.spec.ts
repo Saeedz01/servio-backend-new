@@ -45,6 +45,9 @@ describe('SettingsService', () => {
     expect(stored.contactVisibilityDays).toBe(30);
     expect(stored.maxPrimarySubcategories).toBe(10);
     expect(stored.maxSecondarySubcategories).toBe(5);
+    // The 10/5 above are subcategory limits, NOT reveal costs:
+    // the unlock price is fixed at 1 and read-only.
+    expect(stored.contactUnlockTokenCost).toBe(1);
     expect(stored.updatedBy).toBe(ADMIN_ID);
     expect(prisma.platformSettings.findUnique).toHaveBeenCalledWith({
       where: { key: 'platform' },
@@ -57,6 +60,7 @@ describe('SettingsService', () => {
       contactVisibilityDays: 30,
       maxPrimarySubcategories: 10,
       maxSecondarySubcategories: 5,
+      contactUnlockTokenCost: 1,
       updatedAt: null,
       updatedBy: null,
     });
@@ -349,5 +353,24 @@ describe('SettingsService', () => {
     }
     expect(getSettingsSchema.safeParse({ adminId: 'not-a-uuid' }).success).toBe(false);
     expect(getSettingsSchema.safeParse({}).success).toBe(false);
+  });
+
+  it('contactUnlockTokenCost: always 1, and PATCH cannot change it', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(adminRow());
+    prisma.platformSettings.findUnique.mockResolvedValue(
+      settingsRow({ maxPrimarySubcategories: 10, maxSecondarySubcategories: 5 }),
+    );
+    const service = new SettingsService(prisma as unknown as PrismaService);
+
+    const settings = await service.getForAdmin({ adminId: ADMIN_ID });
+    expect(settings.contactUnlockTokenCost).toBe(1);
+    expect(settings.suspensionDurationDays).toBe(7);
+    expect(settings.contactVisibilityDays).toBe(30);
+
+    // A body carrying only the read-only cost is not a valid update.
+    expect(
+      updateSettingsSchema.safeParse({ adminId: ADMIN_ID, contactUnlockTokenCost: 10 }).success,
+    ).toBe(false);
   });
 });

@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import { CONTACT_UNLOCK_TOKEN_COST } from '../../common/contact-unlock-cost.js';
 import {
   MONTHLY_PROVIDER_COINS,
   toProviderTokenWalletEntity,
@@ -71,19 +72,32 @@ export class WalletsService {
     return rows.map(toProviderTokenWalletEntity);
   }
 
-  /** Deduct coins for a contact reveal (default 1, the unlock cost). Applies monthly refill first. */
-  async spend(providerId: string, amount = 1): Promise<ProviderTokenWalletEntity> {
+  /**
+   * Deduct the contact-unlock price: exactly 1 coin, always.
+   * The `amount` argument is accepted for API compatibility but
+   * its value is ignored — no caller or stored setting can make
+   * an unlock cost more (or less) than CONTACT_UNLOCK_TOKEN_COST.
+   * Applies the monthly refill first, then charges with a
+   * conditional decrement so concurrent spends cannot overdraw.
+   */
+  async spend(providerId: string, amount = CONTACT_UNLOCK_TOKEN_COST): Promise<ProviderTokenWalletEntity> {
     if (!Number.isInteger(amount) || amount < 1) {
       throw new BadRequestException('Spend amount must be a positive integer.');
     }
     const wallet = await this.getOrEnsureForProvider(providerId);
-    if (wallet.balance < amount) {
-      throw new BadRequestException(`Insufficient coins. Need ${amount}, have ${wallet.balance}.`);
-    }
-    const row = await this.prisma.providerTokenWallet.update({
-      where: { id: wallet.id },
-      data: { balance: wallet.balance - amount },
+    const spent = await this.prisma.providerTokenWallet.updateMany({
+      where: { providerId, balance: { gte: CONTACT_UNLOCK_TOKEN_COST } },
+      data: { balance: { decrement: CONTACT_UNLOCK_TOKEN_COST } },
     });
+    if (spent.count < 1) {
+      throw new BadRequestException(
+        `Insufficient coins. Need ${CONTACT_UNLOCK_TOKEN_COST}, have ${wallet.balance}.`,
+      );
+    }
+    const row = await this.prisma.providerTokenWallet.findUnique({ where: { providerId } });
+    if (!row) {
+      throw new NotFoundException(`Wallet for provider "${providerId}" was not found.`);
+    }
     return toProviderTokenWalletEntity(row);
   }
 }

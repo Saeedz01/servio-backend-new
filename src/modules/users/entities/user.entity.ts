@@ -34,6 +34,10 @@ export interface UserEntity {
   status: UserStatus;
   profilePic: string | null;
   providerId: string | null;
+  // The provider's real coin (token wallet) balance, for the
+  // admin users table. Null for non-providers and for a provider
+  // with no wallet row yet — never a fabricated default.
+  coinBalance: number | null;
   /** Present for providers — profile listing fields on `providers`. */
   providerListing: ProviderListingEntity | null;
   suspendedUntil: Date | null;
@@ -43,7 +47,10 @@ export interface UserEntity {
   updatedAt: Date;
 }
 
-type UserRow = User & { role: Role; provider: Provider | null };
+type UserRow = User & {
+  role: Role;
+  provider: (Provider & { tokenWallet?: { balance: number } | null }) | null;
+};
 
 function asAvailability(value: Prisma.JsonValue): ProviderAvailability {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
@@ -86,6 +93,7 @@ export function toUserEntity(
     status: user.status,
     profilePic: user.provider?.profilePic ?? null,
     providerId: user.provider?.id ?? null,
+    coinBalance: user.provider?.tokenWallet?.balance ?? null,
     providerListing: user.provider ? toProviderListing(user.provider) : null,
     suspendedUntil,
     isSuspended:

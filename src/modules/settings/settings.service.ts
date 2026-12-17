@@ -23,6 +23,8 @@ export interface PlatformSettingsValues {
   contactVisibilityDays: number;
   maxPrimarySubcategories: number;
   maxSecondarySubcategories: number;
+  // Fixed at 1, read-only (see common/contact-unlock-cost.ts).
+  contactUnlockTokenCost: number;
   updatedAt: Date | null;
   updatedBy: string | null;
 }

@@ -125,11 +125,15 @@ export class ReportsService {
   //  - Admin (adminId): the full list, as before, with the
   //    reported seeker's real phone.
   //  - Reporter (reporterId): ONLY that reporter's own reports,
-  //    filtered strictly by reporterId, with the reported
-  //    seeker's phone masked — a report must not hand the
-  //    seeker's number to the reporter outside the unlock.
-  //    The reporter must exist (404 otherwise, as in create());
-  //    detail and review stay admin-gated. Filing alone never
+  //    filtered strictly by the resolved provider row, with the
+  //    reported seeker's phone masked — a report must not hand
+  //    the seeker's number to the reporter outside the unlock.
+  //    reporterId may be the provider-row id OR that provider's
+  //    user id (the seeker "My reports" screen passes its user
+  //    id); a known user with no provider row (a seeker/admin)
+  //    cannot have filed reports, so they get an empty list,
+  //    not an error. Only a wholly unknown id 404s. Detail and
+  //    review stay admin-gated. Filing alone never
   //    suspends or approves anything — the 3-strike path in
   //    review() is untouched.
   //
@@ -141,14 +145,18 @@ export class ReportsService {
       if (query.adminId) {
         throw new BadRequestException('Supply exactly one of adminId or reporterId.');
       }
-      const reporter = await this.prisma.provider.findUnique({
-        where: { id: query.reporterId },
-      });
+      const reporter =
+        (await this.prisma.provider.findUnique({ where: { id: query.reporterId } })) ??
+        (await this.prisma.provider.findUnique({ where: { userId: query.reporterId } }));
       if (!reporter) {
+        const user = await this.prisma.user.findUnique({ where: { id: query.reporterId } });
+        if (user) {
+          return [];
+        }
         throw new NotFoundException(`Provider "${query.reporterId}" was not found.`);
       }
       const rows = await this.prisma.userReport.findMany({
-        where: { reporterId: query.reporterId, status: query.status },
+        where: { reporterId: reporter.id, status: query.status },
         include: reportDetailInclude,
         orderBy: { createdAt: 'desc' },
       });

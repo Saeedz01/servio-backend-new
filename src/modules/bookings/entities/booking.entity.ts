@@ -1,4 +1,5 @@
 import type { Booking, BookingStatus, Service } from '@prisma/client';
+import { CONTACT_UNLOCK_TOKEN_COST } from '../../../common/contact-unlock-cost.js';
 
 // Tokens charged to the provider for accepting a booking (and
 // unlocking both phone numbers). Charged once, atomically, inside
@@ -6,7 +7,7 @@ import type { Booking, BookingStatus, Service } from '@prisma/client';
 // same value is exposed on every booking as unlockTokenCost, so
 // clients can derive wallet history without a ledger: an
 // accepted booking cost exactly this, once.
-export const BOOKING_UNLOCK_TOKEN_COST = 1;
+export const BOOKING_UNLOCK_TOKEN_COST = CONTACT_UNLOCK_TOKEN_COST;
 
 // The value phone numbers take while a booking is still locked.
 // The mapper below never returns real digits until the contact is

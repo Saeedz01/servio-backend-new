@@ -29,8 +29,13 @@ import { SuspensionService } from './suspension.service.js';
 import { ProviderServicesService } from '../provider-services/provider-services.service.js';
 
 // Always load the role and the provider row together with a user, so
-// the response can show the role name and the profile picture.
-const userInclude = { role: true, provider: true } as const;
+// the response can show the role name and the profile picture. The
+// provider's wallet balance rides along so every user response
+// (list included) carries the real coinBalance for the admin table.
+const userInclude = {
+  role: true,
+  provider: { include: { tokenWallet: { select: { balance: true } } } },
+} as const;
 
 @Injectable()
 export class UsersService {

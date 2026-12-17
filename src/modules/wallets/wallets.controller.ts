@@ -20,13 +20,13 @@ export class WalletsController {
     return this.walletsService.getOrEnsureForProvider(providerId);
   }
 
-  /** Deduct coins (contact reveal). Body: { amount?: number } default 1, the unlock cost. */
+  /** Deduct the contact-unlock price: always exactly 1 coin. Body { amount?: number } is accepted for compatibility and ignored. */
   @Post('provider/:providerId/spend')
   spend(
     @Param('providerId') providerId: string,
     @Body({ schema: spendSchema }) body: z.infer<typeof spendSchema>,
   ) {
-    return this.walletsService.spend(providerId, body.amount ?? 1);
+    return this.walletsService.spend(providerId, body.amount);
   }
 
   /** Manual / scheduled monthly refill: set every provider wallet to 40 coins. */

@@ -13,6 +13,7 @@ import { ReportsModule } from './modules/reports/reports.module.js';
 import { ReviewsModule } from './modules/reviews/reviews.module.js';
 import { ProviderServicesModule } from './modules/provider-services/provider-services.module.js';
 import { SettingsModule } from './modules/settings/settings.module.js';
+import { AdminModule } from './modules/admin/admin.module.js';
 import { RealtimeModule } from './realtime/realtime.module.js';
 
 const observeKey = process.env.OBSERVE_APP_KEY?.trim();
@@ -49,6 +50,7 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     ReviewsModule,
     SettingsModule,
     ProviderServicesModule,
+    AdminModule,
   ],
   controllers: [AppController],
   providers: [AppService],
