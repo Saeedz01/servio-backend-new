@@ -49,28 +49,30 @@ describe('SpeechService', () => {
     expect(new SpeechService().status().available).toBe(false);
   });
 
-  it('tries free Groq first, then paid OpenAI, then ElevenLabs', () => {
+  it('tries OpenAI (best for Urdu) first, then free Groq, then ElevenLabs', () => {
     process.env.ELEVENLABS_API_KEY = 'el-key';
     process.env.OPENAI_API_KEY = 'oa-key';
     process.env.GROQ_API_KEY = 'gq-key';
-    expect(new SpeechService().status().engines).toEqual(['groq', 'openai', 'elevenlabs']);
+    expect(new SpeechService().status().engines).toEqual(['openai', 'groq', 'elevenlabs']);
   });
 
-  it('falls back from Groq to OpenAI, sending Urdu hints to both', async () => {
+  it('falls back from OpenAI to Groq, sending an Urdu-script prompt to both', async () => {
     process.env.GROQ_API_KEY = 'gq-key';
     process.env.OPENAI_API_KEY = 'oa-key';
     const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
-      expect((init.body as FormData).get('language')).toBe('ur');
-      if (url.startsWith('https://api.groq.com/openai/v1/audio/transcriptions')) {
-        expect((init.body as FormData).get('model')).toBe('whisper-large-v3');
+      const body = init.body as FormData;
+      expect(body.get('language')).toBe('ur');
+      expect(String(body.get('prompt'))).toMatch(/^گھر کی مرمت/);
+      if (url.includes('openai.com')) {
+        expect(body.get('model')).toBe('gpt-4o-transcribe');
         return new Response('rate limited', { status: 429 });
       }
-      expect((init.body as FormData).get('model')).toBe('gpt-4o-mini-transcribe');
+      expect(body.get('model')).toBe('whisper-large-v3');
       return Response.json({ text: 'nalka tapak raha hai' });
     });
     vi.stubGlobal('fetch', fetchMock);
     const result = await new SpeechService().transcribe(audio, 'audio/webm', 'ur');
-    expect(result).toMatchObject({ text: 'nalka tapak raha hai', engine: 'openai' });
+    expect(result).toMatchObject({ text: 'nalka tapak raha hai', engine: 'groq' });
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
@@ -109,5 +111,58 @@ describe('SpeechService', () => {
     process.env.OPENAI_API_KEY = 'oa-key';
     vi.stubGlobal('fetch', vi.fn(async () => new Response('bad', { status: 500 })));
     await expect(new SpeechService().transcribe(audio, 'audio/mp4')).rejects.toMatchObject({ status: 503 });
+  });
+  it('sends learned service words as spelling hints', async () => {
+    process.env.OPENAI_API_KEY = 'oa-key';
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      expect(String((init.body as FormData).get('prompt'))).toContain('tonti');
+      return Response.json({ text: 'tonti kharab hai' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const knowledge = { sttHints: vi.fn().mockResolvedValue(['tonti']) };
+    const service = new SpeechService(undefined, knowledge as never);
+    await expect(service.transcribe(audio, 'audio/webm', 'ur')).resolves.toMatchObject({ text: 'tonti kharab hai' });
+  });
+
+  it('records what a paid engine cost, and skips paid engines over the monthly budget', async () => {
+    process.env.GROQ_API_KEY = 'gq-key';
+    process.env.OPENAI_API_KEY = 'oa-key';
+    process.env.SPEECH_PROVIDER = 'openai,groq';
+    const fetchMock = vi.fn(async (url: string) =>
+      url.includes('openai.com') ? Response.json({ text: 'paid', usage: { type: 'duration', seconds: 30 } }) : Response.json({ text: 'free' }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const budget = { canSpend: vi.fn().mockResolvedValue(true), record: vi.fn().mockResolvedValue(undefined) };
+    const service = new SpeechService(budget as never);
+    await expect(service.transcribe(audio, 'audio/webm', 'ur', 'user-1')).resolves.toMatchObject({ engine: 'openai' });
+    expect(budget.record).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'stt', model: 'gpt-4o-transcribe', audioSeconds: 30, costUsd: 0.003, userId: 'user-1' }),
+    );
+    budget.canSpend.mockResolvedValue(false);
+    budget.record.mockClear();
+    await expect(service.transcribe(audio, 'audio/webm', 'ur')).resolves.toMatchObject({ engine: 'groq', text: 'free' });
+    expect(budget.record).not.toHaveBeenCalled();
+  });
+  it('moves on to the next engine when one writes Hindi script, even told Urdu', async () => {
+    process.env.GROQ_API_KEY = 'gq-key';
+    process.env.OPENAI_API_KEY = 'oa-key';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        Response.json({ text: url.includes('openai.com') ? 'नलका टपक रहा है' : 'نلکا ٹپک رہا ہے' }),
+      ),
+    );
+    await expect(new SpeechService().transcribe(audio, 'audio/webm', 'ur')).resolves.toMatchObject({
+      text: 'نلکا ٹپک رہا ہے',
+      engine: 'groq',
+    });
+  });
+
+  it('converts Hindi script to Urdu letters when every engine writes it', async () => {
+    process.env.OPENAI_API_KEY = 'oa-key';
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ text: 'नलका टपक रहा है, कल सुबह भेजें।' })));
+    const result = await new SpeechService().transcribe(audio, 'audio/webm', 'ur');
+    expect(result.text).toBe('نلکا ٹپک رہا ہے، کل سبہ بھیجیں۔');
+    expect(result.engine).toBe('openai');
   });
 });

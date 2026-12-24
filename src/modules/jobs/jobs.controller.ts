@@ -65,16 +65,12 @@ export class JobsController {
     return this.jobsService.award(id, dto, user);
   }
 
-  /** Seeker shares their number with one bidder (free; unlocks both phones). */
-  @Post(':id/bids/:bidId/share-contact')
+  /** The customer looked at the offers: clears the "new offers" dot. */
+  @Post(':id/offers-seen')
   @HttpCode(200)
   @RequireRole('seeker')
-  shareContact(
-    @Param('id', ParseUUIDPipe) id: string,
-    @Param('bidId', ParseUUIDPipe) bidId: string,
-    @CurrentUser() user: AuthUser,
-  ) {
-    return this.jobsService.shareContact(id, bidId, user);
+  offersSeen(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
+    return this.jobsService.markOffersSeen(id, user);
   }
 
   @Post(':id/cancel')

@@ -1,5 +1,7 @@
 import { Body, Controller, Get, Headers, HttpCode, Post, Query } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
+import { CurrentUser } from '@nestjs/authentication';
+import type { AuthUser } from '../../../common/auth/auth-user.js';
 import { z } from 'zod';
 import { SpeechService } from './speech.service.js';
 
@@ -28,7 +30,8 @@ export class SpeechController {
     @Body() audio: unknown,
     @Headers('content-type') contentType: string | undefined,
     @Query({ schema: transcribeQuerySchema }) query: z.infer<typeof transcribeQuerySchema>,
+    @CurrentUser() user: AuthUser,
   ) {
-    return this.speech.transcribe(audio, contentType, query.lang === 'auto' ? undefined : query.lang);
+    return this.speech.transcribe(audio, contentType, query.lang === 'auto' ? undefined : query.lang, user.id);
   }
 }

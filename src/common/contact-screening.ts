@@ -2,6 +2,7 @@ import {
   DIGIT_WORDS,
   MULTIPLIER_WORDS,
   SCALE_WORDS,
+  TENS_WORDS,
   normaliseForScreening,
 } from './contact-screening-words.js';
 
@@ -35,7 +36,9 @@ import {
 //    price without a currency word is masked.
 //  - Spoken numbers need >= 10 digits, or >= 7 with an 03 / 92 start, so
 //    "do din", "char ghantay", "no problem" are left alone.
-//  - Not handled: tens words ("pachas", "twenty"), letter-for-digit swaps
+//  - Tens words are read ("pachas" 50, "fifty five" 55); Urdu's own
+//    words for 21-99 ("pachpan") are not.
+//  - Not handled: letter-for-digit swaps
 //    other than O-for-0 next to digits, digits split by commas, numbers
 //    spread across several messages, handles without "@" ("insta: ali_k").
 
@@ -65,6 +68,7 @@ interface Unit {
   word: boolean;
   mult?: number;
   scale?: string;
+  tens?: boolean;
 }
 
 const MAX_GAP = 3; // separator chars allowed between two parts of a number
@@ -101,6 +105,8 @@ function classifyWord(norm: string, start: number, end: number): Unit | null {
   const w = norm.slice(start, end);
   const digit = DIGIT_WORDS.get(w);
   if (digit !== undefined) return { start, end, digits: digit, word: true };
+  const tens = TENS_WORDS.get(w);
+  if (tens !== undefined) return { start, end, digits: tens, word: true, tens: true };
   const mult = MULTIPLIER_WORDS.get(w);
   if (mult !== undefined) return { start, end, digits: '', word: true, mult };
   const scale = SCALE_WORDS.get(w);
@@ -127,6 +133,10 @@ function compact(run: Unit[]): Unit[] {
         out.push({ start: u.start, end: u.end, digits: '1' + u.scale, word: true });
       }
       pending = null;
+    } else if (out[out.length - 1]?.tens && u.word && u.digits.length === 1 && u.digits !== '0' && !pending) {
+      // "fifty five" -> 55
+      const prev = out[out.length - 1];
+      out[out.length - 1] = { start: prev.start, end: u.end, digits: prev.digits[0] + u.digits, word: true };
     } else if (pending) {
       const repeated = u.digits[0].repeat(pending.mult! - 1);
       out.push({ start: pending.start, end: u.end, digits: repeated + u.digits, word: true });

@@ -59,6 +59,26 @@ enum CoinTxType {
   REFUND
   ADMIN_ADJUSTMENT
   OPENING_BALANCE
+  // Offers since Dec 2026: coins are held when a provider makes an
+  // offer (BID_HOLD), taken when the customer hires them (HIRE_FEE,
+  // 0 coins: the hold becomes the charge) and given back otherwise
+  // (HOLD_RELEASE). BID_FEE / REFUND remain for older offers.
+  BID_HOLD
+  HIRE_FEE
+  HOLD_RELEASE
+}
+
+enum MessageKind {
+  TEXT
+  VOICE
+}
+
+// What happened when someone tried to share contact details before
+// hire: warned (message not sent), chat paused, or chat blocked.
+enum ContactViolationAction {
+  WARNED
+  PAUSED
+  BLOCKED
 }
 
 enum TopUpStatus {
@@ -213,6 +233,10 @@ model User {
   // so only reports approved after it count toward the next
   // suspension. Null means "count every approved report".
   lastStrikeResetAt   DateTime?           @map("last_strike_reset_at")
+  // Chat before hire is closed for this user until then, after
+  // repeated tries at sharing contact details (contact-guard.service.ts).
+  chatPausedUntil     DateTime?           @map("chat_paused_until")
+  contactViolations   ContactViolation[]
   provider            Provider?
   jobs                Job[]
   bookings            Booking[]
@@ -454,6 +478,9 @@ model Job {
   expiresAt      DateTime?       @map("expires_at")
   status         JobStatus       @default(PENDING)
   requestedAt    DateTime        @default(now()) @map("requested_at")
+  // When the customer last looked at the offers; newer offers show
+  // as "new" (a dot on the job card).
+  offersSeenAt   DateTime?       @map("offers_seen_at")
   bids           Bid[]
   conversations  Conversation[]
   contactReveals ContactReveal[]
@@ -467,22 +494,26 @@ model Job {
 }
 
 model Bid {
-  id              String    @id @default(uuid()) @db.Uuid
-  providerId      String    @map("provider_id") @db.Uuid
-  provider        Provider  @relation(fields: [providerId], references: [id], onDelete: Cascade)
-  jobId           String    @map("job_id") @db.Uuid
-  job             Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
-  price           Float     @default(0)
-  note            String    @default("")
-  visitFee        Float     @default(0) @map("visit_fee")
+  id              String        @id @default(uuid()) @db.Uuid
+  providerId      String        @map("provider_id") @db.Uuid
+  provider        Provider      @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  jobId           String        @map("job_id") @db.Uuid
+  job             Job           @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  price           Float         @default(0)
+  note            String        @default("")
+  visitFee        Float         @default(0) @map("visit_fee")
   // Coins charged when the bid was placed, and when they were refunded.
-  feeCoins        Int       @default(0) @map("fee_coins")
-  feeRefundedAt   DateTime? @map("fee_refunded_at")
-  // The seeker chose to share their number with this bidder before awarding.
-  contactSharedAt DateTime? @map("contact_shared_at")
-  status          BidStatus @default(PENDING)
-  createdAt       DateTime  @default(now()) @map("created_at")
-  updatedAt       DateTime  @updatedAt @map("updated_at")
+  feeCoins        Int           @default(0) @map("fee_coins")
+  feeRefundedAt   DateTime?     @map("fee_refunded_at")
+  // Legacy: the seeker shared their number before awarding (removed
+  // Dec 2026: numbers are only shown after hire). Kept for history.
+  contactSharedAt DateTime?     @map("contact_shared_at")
+  // When the held coins were taken because this offer was hired.
+  feeChargedAt    DateTime?     @map("fee_charged_at")
+  conversation    Conversation?
+  status          BidStatus     @default(PENDING)
+  createdAt       DateTime      @default(now()) @map("created_at")
+  updatedAt       DateTime      @updatedAt @map("updated_at")
 
   @@unique([providerId, jobId])
   @@index([jobId, status])
@@ -498,8 +529,13 @@ model Conversation {
   id         String    @id @default(uuid()) @db.Uuid
   bookingId  String?   @unique @map("booking_id") @db.Uuid
   booking    Booking?  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
-  jobId      String?   @unique @map("job_id") @db.Uuid
+  jobId      String?   @map("job_id") @db.Uuid
   job        Job?      @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  // The offer this chat is about. Before hire the customer can chat
+  // with each bidder separately (capped, no contact details); on hire
+  // that chat simply carries on, with numbers shown.
+  bidId      String?   @unique @map("bid_id") @db.Uuid
+  bid        Bid?      @relation(fields: [bidId], references: [id], onDelete: SetNull)
   seekerId   String    @map("seeker_id") @db.Uuid
   seeker     User      @relation(fields: [seekerId], references: [id], onDelete: Cascade)
   providerId String    @map("provider_id") @db.Uuid
@@ -508,6 +544,7 @@ model Conversation {
   createdAt  DateTime  @default(now()) @map("created_at")
   updatedAt  DateTime  @updatedAt @map("updated_at")
 
+  @@index([jobId])
   @@map("conversations")
 }
 
@@ -517,7 +554,11 @@ model Message {
   conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   senderId       String       @map("sender_id") @db.Uuid
   sender         User         @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  // For a voice note: what was said (written out, screened), shown under the player.
   body           String
+  kind           MessageKind  @default(TEXT)
+  audioSeconds   Int?         @map("audio_seconds")
+  voiceClip      VoiceClip?
   isRead         Boolean      @default(false) @map("is_read")
   createdAt      DateTime     @default(now()) @map("created_at")
   updatedAt      DateTime     @updatedAt @map("updated_at")
@@ -735,4 +776,141 @@ model RefreshToken {
   @@index([familyId])
   @@index([userId])
   @@map("refresh_tokens")
+}
+
+// ---------------------------------------------------------------
+// AI layer (src/modules/ai). These tables belong to the AI module
+// only and hold no foreign keys into other features (user and job
+// ids are plain columns), so the module can later move to a service
+// of its own with its tables.
+// ---------------------------------------------------------------
+
+enum AiReviewStatus {
+  SUGGESTED
+  APPROVED
+  REJECTED
+}
+
+enum AiEntrySource {
+  LEARNED
+  ADMIN
+}
+
+// One understanding of a person's words: what they said, what the
+// AI made of it and, once the job is posted, what they actually
+// chose. The difference is what the AI learns from.
+model AiTurn {
+  id              String   @id @default(uuid()) @db.Uuid
+  userId          String?  @map("user_id") @db.Uuid
+  // 'job-understand'
+  kind            String
+  inputText       String   @map("input_text")
+  // Script/language of the words: ur (Urdu script), ro (Roman Urdu), en.
+  inputLang       String?  @map("input_lang")
+  uiLang          String?  @map("ui_lang")
+  // Model that answered, or 'rules' when no model was used.
+  engine          String
+  output          Json
+  latencyMs       Int      @map("latency_ms")
+  costUsd         Float    @default(0) @map("cost_usd")
+  jobId           String?  @map("job_id") @db.Uuid
+  // What was posted, and which fields the person changed.
+  outcome         Json?
+  correctedFields String[] @default([]) @map("corrected_fields")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  @@index([createdAt])
+  @@index([userId, createdAt])
+  @@map("ai_turns")
+}
+
+// Every paid AI call (language model or speech-to-text), for the
+// monthly spending cap (AI_MONTHLY_BUDGET_USD).
+model AiUsage {
+  id           String   @id @default(uuid()) @db.Uuid
+  // 'llm' | 'stt'
+  kind         String
+  label        String
+  model        String
+  inputTokens  Int      @default(0) @map("input_tokens")
+  outputTokens Int      @default(0) @map("output_tokens")
+  audioSeconds Float    @default(0) @map("audio_seconds")
+  costUsd      Float    @map("cost_usd")
+  userId       String?  @map("user_id") @db.Uuid
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  @@index([createdAt])
+  @@map("ai_usage")
+}
+
+// Local words and what they mean ("tonti" = tap, plumber). The
+// built-in list lives in code (ai/knowledge/lexicon.ts); rows here
+// are words learned from corrections or added by an admin.
+model AiLexiconEntry {
+  id           String         @id @default(uuid()) @db.Uuid
+  // Lower-case, as people write or say it.
+  term         String         @unique
+  meaning      String
+  categorySlug String?        @map("category_slug")
+  status       AiReviewStatus @default(SUGGESTED)
+  source       AiEntrySource
+  // Times the learning job saw this correction.
+  hits         Int            @default(1)
+  createdAt    DateTime       @default(now()) @map("created_at")
+  updatedAt    DateTime       @updatedAt @map("updated_at")
+
+  @@map("ai_lexicon")
+}
+
+// Worked examples shown to the model with similar requests. The
+// built-in ones live in code (ai/knowledge/examples.ts); rows here
+// come from people's corrections and need an admin's approval.
+model AiExample {
+  id        String         @id @default(uuid()) @db.Uuid
+  text      String
+  // { categorySlug, dayOffset, timeSlot, urgency, budgetMin, budgetMax }
+  expected  Json
+  status    AiReviewStatus @default(SUGGESTED)
+  source    AiEntrySource
+  turnId    String?        @unique @map("turn_id") @db.Uuid
+  createdAt DateTime       @default(now()) @map("created_at")
+  updatedAt DateTime       @updatedAt @map("updated_at")
+
+  @@index([status])
+  @@map("ai_examples")
+}
+
+// A voice note's audio (Opus/WebM, ~3 KB a second), served only to
+// the two people in its chat. Small enough to keep in the database
+// for now; move to file storage (@nestjs/storage) if volume grows.
+model VoiceClip {
+  id        String   @id @default(uuid()) @db.Uuid
+  messageId String   @unique @map("message_id") @db.Uuid
+  message   Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  mimeType  String   @map("mime_type")
+  data      Bytes
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("voice_clips")
+}
+
+// One try at sharing contact details where that is not allowed
+// (chat before hire, job text, offer notes). The rule that turns
+// these into warn -> pause -> block lives in contact-guard.service.ts.
+model ContactViolation {
+  id             String                 @id @default(uuid()) @db.Uuid
+  userId         String                 @map("user_id") @db.Uuid
+  user           User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversationId String?                @map("conversation_id") @db.Uuid
+  // chat | voice | job | offer
+  context        String
+  // The text with the contact details masked, for the admin.
+  excerpt        String
+  action         ContactViolationAction
+  createdAt      DateTime               @default(now()) @map("created_at")
+
+  @@index([userId, createdAt])
+  @@index([createdAt])
+  @@map("contact_violations")
 }

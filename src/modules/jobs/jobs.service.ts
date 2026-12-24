@@ -30,18 +30,22 @@ import type { AwardJobDto } from './dto/award-job.dto.js';
 import type { RecommendProvidersQuery } from './dto/recommend-providers.dto.js';
 import { toJobEntity, type JobEntity } from './entities/job.entity.js';
 import { isBidContactUnlocked } from './entities/bid.entity.js';
+import { ContactGuardService } from '../contact-guard/contact-guard.service.js';
+import { activeContactPairs } from './contact-window.js';
 
 // Job lifecycle and the coin rules around it:
 //  - Posting is free for seekers. The bid fee providers will pay is
 //    fixed at posting from the budget (pricing.ts) and stored on the job.
 //  - A job is open for bids until it is awarded, cancelled, deleted
 //    or expires (jobExpiryDays). At most maxBidsPerJob live bids.
-//  - Cancel / delete / expiry with no award refunds every pending
-//    bid's fee. A withdrawn bid, or one that lost to another bid, is
-//    not refunded: the provider got a real lead.
-//  - The seeker controls contact: awarding a bid, or "share my number"
-//    with a bidder, unlocks both phones for that pair. Providers can
-//    never buy a number on their own.
+//  - An offer HOLDS the job's fee (bids.service). Hiring takes the
+//    hired offer's hold; every other way an offer ends (lost to another
+//    offer, withdrawn, job cancelled, deleted or expired) gives it back.
+//  - Numbers are shown only after hire: hiring unlocks both phones for
+//    the pair (for contactVisibilityDays). Before that the two sides
+//    talk in the app's chat (capped, no contact details). Providers see
+//    only the area and a rough pin before hire, never the address.
+//  - Job text may not carry contact details (contact-guard).
 
 const jobInclude = {
   seeker: { select: { id: true, name: true, phone: true } },
@@ -59,6 +63,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   private readonly suspension: SuspensionService;
   private readonly settings: SettingsService;
   private readonly wallets: WalletsService;
+  private readonly guard: ContactGuardService;
   private sweepTimer?: NodeJS.Timeout;
 
   constructor(
@@ -67,7 +72,9 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     @Optional() suspension?: SuspensionService,
     @Optional() settings?: SettingsService,
     @Optional() wallets?: WalletsService,
+    @Optional() guard?: ContactGuardService,
   ) {
+    this.guard = guard ?? new ContactGuardService(prisma);
     this.settings = settings ?? new SettingsService(prisma);
     this.suspension = suspension ?? new SuspensionService(prisma, this.settings);
     this.wallets = wallets ?? new WalletsService(prisma, this.settings);
@@ -120,6 +127,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
 
     const category = await this.prisma.serviceCategory.findUnique({ where: { id: dto.categoryId } });
     if (!category || !category.isActive) throw new NotFoundException('Service category not found.');
+    await this.guard.check([dto.title, dto.description, dto.originalText], { userId: dto.seekerId, context: 'job' });
 
     const settings = await this.settings.getSettings();
     const leadFeeCoins = leadFeeFor({
@@ -153,7 +161,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       include: jobInclude,
     });
     const entity = toJobEntity(job, { bidCount: 0, maxBids: settings.maxBidsPerJob });
-    this.gateway?.emitJobPosted(job.categoryId, entity);
+    // Providers get the area only, never the address.
+    this.gateway?.emitJobPosted(job.categoryId, toJobEntity(job, { bidCount: 0, maxBids: settings.maxBidsPerJob, exactPlace: false }));
     return entity;
   }
 
@@ -183,7 +192,10 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     };
     const jobs = await this.prisma.job.findMany({ where, include: jobInclude, orderBy: { createdAt: 'desc' }, ...page });
     const counts = await this.liveBidCounts(jobs.map((j) => j.id));
-    return jobs.map((job) => toJobEntity(job, { bidCount: counts.get(job.id) ?? 0, maxBids: maxBidsPerJob }));
+    const fresh = await this.newOfferCounts(jobs);
+    return jobs.map((job) =>
+      toJobEntity(job, { bidCount: counts.get(job.id) ?? 0, maxBids: maxBidsPerJob, newOfferCount: fresh.get(job.id) ?? 0 }),
+    );
   }
 
   // A provider sees open jobs in the categories they offer, plus every
@@ -199,7 +211,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     if (actor.status !== 'ACTIVE') return [];
     const myBids = await this.prisma.bid.findMany({
       where: { providerId },
-      select: { id: true, jobId: true, status: true, price: true, contactSharedAt: true },
+      select: { id: true, jobId: true, status: true, price: true },
     });
     const bidByJob = new Map(myBids.map((b) => [b.jobId, b]));
     let where: Prisma.JobWhereInput;
@@ -222,11 +234,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       ...page,
     });
     const counts = await this.liveBidCounts(jobs.map((j) => j.id));
+    const active = await activeContactPairs(this.prisma, jobs.map((j) => ({ seekerId: j.seekerId, providerId })));
     return jobs.map((job) => {
       const bid = bidByJob.get(job.id);
-      const unlocked = bid ? isBidContactUnlocked(bid) : false;
+      const hired = bid ? isBidContactUnlocked(bid) : false;
+      const unlocked = hired && active.has(`${job.seekerId}:${providerId}`);
       return toJobEntity(job, {
         showSeekerPhone: unlocked,
+        exactPlace: hired,
         bidCount: counts.get(job.id) ?? 0,
         maxBids,
         myBid: bid ? { id: bid.id, status: bid.status, price: bid.price, contactUnlocked: unlocked } : null,
@@ -242,6 +257,32 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       offered = [...new Set(services.map((s) => s.categoryId))];
     }
     return offered;
+  }
+
+  /** Offers still open that came in after the customer last looked. */
+  private async newOfferCounts(jobs: { id: string; status: string; offersSeenAt: Date | null }[]): Promise<Map<string, number>> {
+    const open = jobs.filter((j) => j.status === 'PENDING');
+    const out = new Map<string, number>();
+    if (open.length === 0) return out;
+    const bids = await this.prisma.bid.findMany({
+      where: { jobId: { in: open.map((j) => j.id) }, status: 'PENDING' },
+      select: { jobId: true, createdAt: true },
+    });
+    const seen = new Map(open.map((j) => [j.id, j.offersSeenAt]));
+    for (const b of bids) {
+      const at = seen.get(b.jobId);
+      if (!at || b.createdAt > at) out.set(b.jobId, (out.get(b.jobId) ?? 0) + 1);
+    }
+    return out;
+  }
+
+  /** The customer looked at the offers: the "new" dot goes away. */
+  async markOffersSeen(id: string, actor: AuthUser): Promise<{ ok: true }> {
+    const job = await this.prisma.job.findUnique({ where: { id }, select: { seekerId: true } });
+    if (!job) throw new NotFoundException('Job not found.');
+    if (job.seekerId !== actor.id) throw new ForbiddenException('Only the customer can do this.');
+    await this.prisma.job.update({ where: { id }, data: { offersSeenAt: new Date() } });
+    return { ok: true };
   }
 
   private async liveBidCounts(jobIds: string[]): Promise<Map<string, number>> {
@@ -267,9 +308,12 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         where: { providerId_jobId: { providerId: actor.providerId, jobId: id } },
       });
       if (bid || job.status === 'PENDING') {
-        const unlocked = bid ? isBidContactUnlocked(bid) : false;
+        const hired = bid ? isBidContactUnlocked(bid) : false;
+        const active = hired ? await activeContactPairs(this.prisma, [{ seekerId: job.seekerId, providerId: actor.providerId }]) : new Set();
+        const unlocked = hired && active.size > 0;
         return toJobEntity(job, {
           showSeekerPhone: unlocked,
+          exactPlace: hired,
           bidCount,
           maxBids: maxBidsPerJob,
           myBid: bid ? { id: bid.id, status: bid.status, price: bid.price, contactUnlocked: unlocked } : null,
@@ -290,6 +334,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     this.assertOwner(existing, actor, 'edit');
     await this.gateSeeker(existing.seekerId);
     if (existing.status !== 'PENDING') throw new ConflictException('Only an open job can be edited.');
+    await this.guard.check([dto.title, dto.description, dto.originalText], { userId: existing.seekerId, context: 'job' });
     const data: Prisma.JobUpdateInput = {
       ...(dto.title !== undefined ? { title: maskContacts(dto.title) } : {}),
       ...(dto.description !== undefined ? { description: maskContacts(dto.description) } : {}),
@@ -344,7 +389,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   private async refundPendingBids(tx: Tx, jobId: string, note: string, createdById: string | null) {
     const bids = await tx.bid.findMany({ where: { jobId, status: 'PENDING' } });
     for (const bid of bids) {
-      await this.wallets.refundBidFee(tx, bid, note, createdById);
+      await this.wallets.releaseBidFee(tx, bid, note, createdById);
     }
     await tx.bid.updateMany({ where: { jobId, status: 'PENDING' }, data: { status: 'REJECTED' } });
     return bids.length;
@@ -374,10 +419,9 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   // ----------------------------------------------------------- award etc.
 
   // Seeker picks a bid. In one transaction, under a row lock on the job:
-  // the job is AWARDED, the bid ACCEPTED, the other pending bids
-  // REJECTED (no refund: they had a fair chance), both phones unlock
-  // for the pair (no extra charge: the provider paid to bid), and the
-  // job's chat opens.
+  // the job is AWARDED, the bid ACCEPTED and its held coins taken, the
+  // other pending bids REJECTED with their holds given back, both phones
+  // unlock for the pair, and the offer's chat carries on.
   async award(id: string, dto: AwardJobDto, actor: AuthUser): Promise<JobEntity> {
     const existing = await this.prisma.job.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('Job not found.');
@@ -394,15 +438,22 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       if (!bid || bid.jobId !== id) throw new NotFoundException('Bid not found on this job.');
       if (bid.status !== 'PENDING') throw new ConflictException('This bid is no longer available.');
       await this.unlockPair(tx, job.seekerId, bid.providerId, id);
+      await this.wallets.captureBidHold(tx, bid);
       await tx.bid.update({ where: { id: bid.id }, data: { status: 'ACCEPTED' } });
+      const others = await tx.bid.findMany({ where: { jobId: id, status: 'PENDING', id: { not: bid.id } } });
+      for (const other of others) {
+        await this.wallets.releaseBidFee(tx, other, 'The customer hired someone else');
+      }
       await tx.bid.updateMany({
         where: { jobId: id, status: 'PENDING', id: { not: bid.id } },
         data: { status: 'REJECTED' },
       });
-      const conversation = await tx.conversation.findUnique({ where: { jobId: id } });
+      // The chat about this offer carries on (now with numbers); one is
+      // opened if they never chatted before hiring.
+      const conversation = await tx.conversation.findUnique({ where: { bidId: bid.id } });
       if (!conversation) {
         await tx.conversation.create({
-          data: { bookingId: null, jobId: id, seekerId: job.seekerId, providerId: bid.providerId },
+          data: { bookingId: null, jobId: id, bidId: bid.id, seekerId: job.seekerId, providerId: bid.providerId },
         });
       }
       const updated = await tx.job.update({ where: { id }, data: { status: 'AWARDED' }, include: jobInclude });
@@ -411,34 +462,6 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     const entity = toJobEntity(awarded);
     this.gateway?.emitJobAwarded(awarded.seekerId, providerUserId, entity);
     return entity;
-  }
-
-  /**
-   * Seeker shares their number with one bidder before deciding (e.g. to
-   * talk on the phone). Free for both; both phones unlock for the pair.
-   */
-  async shareContact(id: string, bidId: string, actor: AuthUser) {
-    const job = await this.prisma.job.findUnique({ where: { id } });
-    if (!job) throw new NotFoundException('Job not found.');
-    if (job.seekerId !== actor.id) throw new ForbiddenException('Only the customer can share their number.');
-    await this.gateSeeker(job.seekerId);
-    if (job.status !== 'PENDING' && job.status !== 'AWARDED') {
-      throw new ConflictException('This job is closed.');
-    }
-    const bid = await this.prisma.bid.findUnique({
-      where: { id: bidId },
-      include: { provider: { select: { userId: true, user: { select: { name: true, phone: true } } } } },
-    });
-    if (!bid || bid.jobId !== id) throw new NotFoundException('Bid not found on this job.');
-    if (bid.status !== 'PENDING' && bid.status !== 'ACCEPTED') {
-      throw new ConflictException('This bid is no longer active.');
-    }
-    await this.prisma.$transaction(async (tx) => {
-      await tx.bid.update({ where: { id: bidId }, data: { contactSharedAt: bid.contactSharedAt ?? new Date() } });
-      await this.unlockPair(tx, job.seekerId, bid.providerId, id);
-    });
-    this.gateway?.emitContactShared(bid.provider.userId, { jobId: id, bidId });
-    return { bidId, contactUnlocked: true, providerName: bid.provider.user.name, providerPhone: bid.provider.user.phone };
   }
 
   // Pair visibility lives on the (seeker, provider) ContactReveal row,

@@ -9,13 +9,15 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { ServioGateway } from '../../realtime/servio.gateway.js';
 import { maskContacts } from '../../common/contact-screening.js';
+import { ContactGuardService } from '../contact-guard/contact-guard.service.js';
+import { activeContactPairs } from './contact-window.js';
 import type { AuthUser } from '../../common/auth/auth-user.js';
 import { SettingsService } from '../settings/settings.service.js';
 import { WalletsService } from '../wallets/wallets.service.js';
 import type { CreateBidDto } from './dto/create-bid.dto.js';
 import type { UpdateBidDto } from './dto/update-bid.dto.js';
 import type { ListBidsQuery } from './dto/list-bids.dto.js';
-import { toBidEntity, type BidEntity } from './entities/bid.entity.js';
+import { toBidEntity, type BidEntity, type BidViewOptions } from './entities/bid.entity.js';
 
 const bidInclude = {
   provider: {
@@ -32,22 +34,30 @@ const bidInclude = {
 
 type BidRow = Prisma.BidGetPayload<{ include: typeof bidInclude }>;
 
-// Bidding costs the job's leadFeeCoins, charged in the same
-// transaction that creates the bid, under a row lock on the job so the
-// bid cap holds even when many providers bid at once.
+// Making an offer HOLDS the job's leadFeeCoins (taken from the balance
+// in the same transaction that creates the bid, under a row lock on the
+// job so the bid cap holds even when many providers bid at once). The
+// hold is taken for good only if the customer hires this offer
+// (jobs.service award); otherwise it comes back (withdraw, another offer
+// hired, job cancelled or expired). Offer notes may not carry contact
+// details (contact-guard), and the provider's number is shown only after
+// hire.
 @Injectable()
 export class BidsService {
   private readonly settings: SettingsService;
   private readonly wallets: WalletsService;
+  private readonly guard: ContactGuardService;
 
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly gateway?: ServioGateway,
     @Optional() settings?: SettingsService,
     @Optional() wallets?: WalletsService,
+    @Optional() guard?: ContactGuardService,
   ) {
     this.settings = settings ?? new SettingsService(prisma);
     this.wallets = wallets ?? new WalletsService(prisma, this.settings);
+    this.guard = guard ?? new ContactGuardService(prisma);
   }
 
   async create(dto: CreateBidDto): Promise<BidEntity & { walletBalance: number }> {
@@ -57,6 +67,8 @@ export class BidsService {
     });
     if (!provider) throw new NotFoundException('Provider not found.');
     if (provider.user.status !== 'ACTIVE') throw new ForbiddenException('Your account is not active.');
+    await this.guard.assertCanReach(provider.user.id);
+    await this.guard.check(dto.note ?? '', { userId: provider.user.id, context: 'offer' });
     const offered = await this.offeredCategories(dto.providerId);
     const { maxBidsPerJob } = await this.settings.getSettings();
 
@@ -92,10 +104,10 @@ export class BidsService {
       });
       const balanceAfter =
         job.leadFeeCoins > 0
-          ? await this.wallets.charge(tx, dto.providerId, job.leadFeeCoins, 'BID_FEE', {
+          ? await this.wallets.charge(tx, dto.providerId, job.leadFeeCoins, 'BID_HOLD', {
               bidId: created.id,
               jobId: job.id,
-              note: 'Offer on a job',
+              note: 'Held for your offer: taken only if you are hired',
             })
           : (await tx.providerTokenWallet.findUnique({ where: { providerId: dto.providerId } }))?.balance ?? 0;
       return { bid: created, balance: balanceAfter, seekerId: job.seekerId };
@@ -127,25 +139,40 @@ export class BidsService {
     }
     const bids = await this.prisma.bid.findMany({
       where,
-      include: bidInclude,
+      include: { ...bidInclude, job: { select: { seekerId: true, offersSeenAt: true } }, conversation: { select: { id: true } } },
       orderBy: { createdAt: 'desc' },
       take: query.limit,
       skip: query.offset,
     });
-    return this.toEntities(bids, { showProviderPhone: actor.role === 'seeker' });
+    const active = await activeContactPairs(
+      this.prisma,
+      bids.filter((b) => b.status === 'ACCEPTED').map((b) => ({ seekerId: b.job.seekerId, providerId: b.providerId })),
+    );
+    const isSeeker = actor.role === 'seeker';
+    return this.toEntities(bids, (bid) => ({
+      showProviderPhone: isSeeker,
+      contactActive: active.has(`${bid.job.seekerId}:${bid.providerId}`),
+      conversationId: bid.conversation?.id ?? null,
+      ...(isSeeker ? { isNew: !bid.job.offersSeenAt || bid.createdAt > bid.job.offersSeenAt } : {}),
+    }));
   }
 
   async findOne(id: string, actor: AuthUser): Promise<BidEntity> {
     const bid = await this.prisma.bid.findUnique({
       where: { id },
-      include: { ...bidInclude, job: { select: { seekerId: true } } },
+      include: { ...bidInclude, job: { select: { seekerId: true } }, conversation: { select: { id: true } } },
     });
     if (!bid) throw new NotFoundException('Offer not found.');
     const isSeeker = bid.job.seekerId === actor.id;
     if (actor.role !== 'admin' && !isSeeker && bid.providerId !== actor.providerId) {
       throw new NotFoundException('Offer not found.');
     }
-    return this.toEntity(bid, { showProviderPhone: isSeeker });
+    const active = await activeContactPairs(this.prisma, [{ seekerId: bid.job.seekerId, providerId: bid.providerId }]);
+    return this.toEntity(bid, {
+      showProviderPhone: isSeeker,
+      contactActive: active.size > 0,
+      conversationId: bid.conversation?.id ?? null,
+    });
   }
 
   private async loadOwn(id: string, providerId: string) {
@@ -157,6 +184,11 @@ export class BidsService {
 
   async update(id: string, dto: UpdateBidDto): Promise<BidEntity> {
     await this.loadOwn(id, dto.providerId);
+    if (dto.note !== undefined) {
+      const owner = await this.prisma.provider.findUniqueOrThrow({ where: { id: dto.providerId }, select: { userId: true } });
+      await this.guard.assertCanReach(owner.userId);
+      await this.guard.check(dto.note, { userId: owner.userId, context: 'offer' });
+    }
     const bid = await this.prisma.bid.update({
       where: { id },
       data: {
@@ -171,11 +203,15 @@ export class BidsService {
     return entity;
   }
 
-  /** Provider takes back an offer. The fee is not refunded (they chose to). */
+  /** Provider takes back an offer. The held coins come back. */
   async withdraw(id: string, providerId: string): Promise<BidEntity> {
     await this.loadOwn(id, providerId);
-    const changed = await this.prisma.bid.updateMany({ where: { id, status: 'PENDING' }, data: { status: 'WITHDRAWN' } });
-    if (changed.count !== 1) throw new ConflictException('Only a pending offer can be withdrawn.');
+    await this.prisma.$transaction(async (tx) => {
+      const changed = await tx.bid.updateMany({ where: { id, status: 'PENDING' }, data: { status: 'WITHDRAWN' } });
+      if (changed.count !== 1) throw new ConflictException('Only a pending offer can be withdrawn.');
+      const bid = await tx.bid.findUniqueOrThrow({ where: { id } });
+      await this.wallets.releaseBidFee(tx, bid, 'You took back your offer');
+    });
     const bid = await this.prisma.bid.findUniqueOrThrow({
       where: { id },
       include: { ...bidInclude, job: { select: { seekerId: true } } },
@@ -185,12 +221,12 @@ export class BidsService {
     return entity;
   }
 
-  private async toEntity(bid: BidRow, options: { showProviderPhone?: boolean } = {}): Promise<BidEntity> {
-    const [entity] = await this.toEntities([bid], options);
+  private async toEntity(bid: BidRow, options: BidViewOptions = {}): Promise<BidEntity> {
+    const [entity] = await this.toEntities([bid], () => options);
     return entity;
   }
 
-  private async toEntities(bids: BidRow[], options: { showProviderPhone?: boolean } = {}): Promise<BidEntity[]> {
+  private async toEntities<T extends BidRow>(bids: T[], optionsFor: (bid: T) => BidViewOptions = () => ({})): Promise<BidEntity[]> {
     const subcategoryIds = [
       ...new Set(bids.flatMap((bid) => bid.provider.providerServices.flatMap((row) => row.subcategoryIds))),
     ];
@@ -203,7 +239,7 @@ export class BidsService {
       for (const row of rows) namesById.set(row.id, row.name);
     }
     return bids.map((bid) => {
-      const entity = toBidEntity(bid, namesById, options);
+      const entity = toBidEntity(bid, namesById, optionsFor(bid));
       return { ...entity, provider: { ...entity.provider, about: maskContacts(entity.provider.about) } };
     });
   }

@@ -121,23 +121,58 @@ export class WalletsService {
   }
 
   /**
-   * Refunds a bid's fee once (no-op if already refunded or free).
-   * Returns the coins refunded.
+   * Gives back the coins held for an offer that was not hired (lost,
+   * withdrawn, cancelled, expired). Once only, and never after the
+   * hold was taken by a hire. Returns the coins given back.
    */
-  async refundBidFee(tx: Tx, bid: { id: string; providerId: string; jobId: string; feeCoins: number }, note: string, createdById?: string | null): Promise<number> {
+  async releaseBidFee(
+    tx: Tx,
+    bid: { id: string; providerId: string; jobId: string; feeCoins: number },
+    note: string,
+    createdById?: string | null,
+  ): Promise<number> {
     if (bid.feeCoins <= 0) return 0;
     const marked = await tx.bid.updateMany({
-      where: { id: bid.id, feeRefundedAt: null },
+      where: { id: bid.id, feeRefundedAt: null, feeChargedAt: null },
       data: { feeRefundedAt: new Date() },
     });
     if (marked.count !== 1) return 0;
-    await this.credit(tx, bid.providerId, bid.feeCoins, 'REFUND', {
+    await this.credit(tx, bid.providerId, bid.feeCoins, 'HOLD_RELEASE', {
       bidId: bid.id,
       jobId: bid.jobId,
       note,
       createdById: createdById ?? null,
     });
     return bid.feeCoins;
+  }
+
+  /**
+   * The customer hired this offer: the held coins become the charge.
+   * No balance change (they left the balance when held); the ledger
+   * gets a 0-coin HIRE_FEE row so the history reads "charged".
+   */
+  async captureBidHold(tx: Tx, bid: { id: string; providerId: string; jobId: string; feeCoins: number }): Promise<void> {
+    if (bid.feeCoins <= 0) return;
+    const marked = await tx.bid.updateMany({
+      where: { id: bid.id, feeRefundedAt: null, feeChargedAt: null },
+      data: { feeChargedAt: new Date() },
+    });
+    if (marked.count !== 1) return;
+    const wallet = await tx.providerTokenWallet.findUnique({ where: { providerId: bid.providerId } });
+    await this.record(tx, bid.providerId, 'HIRE_FEE', 0, wallet?.balance ?? 0, {
+      bidId: bid.id,
+      jobId: bid.jobId,
+      note: `${bid.feeCoins} coins for a job you got`,
+    });
+  }
+
+  /** Coins held for offers still waiting for the customer's choice. */
+  async heldCoins(providerId: string): Promise<number> {
+    const sum = await this.prisma.bid.aggregate({
+      where: { providerId, status: 'PENDING', feeRefundedAt: null, feeChargedAt: null },
+      _sum: { feeCoins: true },
+    });
+    return sum._sum.feeCoins ?? 0;
   }
 
   private async record(tx: Tx, providerId: string, type: CoinTxType, delta: number, balanceAfter: number, refs: LedgerRefs) {
@@ -180,6 +215,7 @@ export class WalletsService {
     return {
       providerId,
       balance: wallet.balance,
+      heldCoins: await this.heldCoins(providerId),
       entries: rows.map((r) => toCoinTransactionEntity({ ...r, jobTitle: r.jobId ? titles.get(r.jobId) : null })),
     };
   }

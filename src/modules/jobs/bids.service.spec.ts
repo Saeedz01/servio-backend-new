@@ -13,6 +13,7 @@ function makePrismaMock() {
   const prisma = {
     provider: {
       findUnique: vi.fn().mockResolvedValue({ id: 'provider-1', user: { id: 'user-p', status: 'ACTIVE' } }),
+      findUniqueOrThrow: vi.fn().mockResolvedValue({ userId: 'user-p' }),
     },
     providerService: { findMany: vi.fn().mockResolvedValue([{ categoryId: 'cat-1' }]) },
     service: { findMany: vi.fn().mockResolvedValue([]) },
@@ -29,17 +30,23 @@ function makePrismaMock() {
       update: vi.fn(),
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
     },
+    // Contact guard (real ContactGuardService over this mock).
+    user: { findUnique: vi.fn().mockResolvedValue({ chatPausedUntil: null }), update: vi.fn() },
+    contactViolation: { findMany: vi.fn().mockResolvedValue([]), create: vi.fn() },
+    contactReveal: { findMany: vi.fn().mockResolvedValue([]) },
     $queryRaw: vi.fn().mockResolvedValue([]),
     $transaction: vi.fn(),
   };
-  prisma.$transaction.mockImplementation(async (fn: (tx: unknown) => unknown) => fn(prisma));
+  prisma.$transaction.mockImplementation(async (arg: unknown) =>
+    typeof arg === 'function' ? (arg as (tx: unknown) => unknown)(prisma) : Promise.all(arg as unknown[]),
+  );
   return prisma;
 }
 
 function setup() {
   const prisma = makePrismaMock();
   const gateway = { emitBidPlaced: vi.fn(), emitBidUpdated: vi.fn() };
-  const wallets = { charge: vi.fn().mockResolvedValue(85), refundBidFee: vi.fn() };
+  const wallets = { charge: vi.fn().mockResolvedValue(85), releaseBidFee: vi.fn().mockResolvedValue(15) };
   const service = new BidsService(
     prisma as unknown as PrismaService,
     gateway as unknown as ServioGateway,
@@ -72,6 +79,7 @@ function bidRow(overrides: Record<string, unknown> = {}) {
     status: 'PENDING',
     feeCoins: 15,
     feeRefundedAt: null,
+    feeChargedAt: null,
     contactSharedAt: null,
     createdAt: new Date(),
     updatedAt: new Date(),
@@ -120,22 +128,45 @@ async function codeOf(promise: Promise<unknown>) {
 
 describe('BidsService', () => {
   describe('create', () => {
-    it('charges the job bid fee inside the locked transaction and returns the new balance', async () => {
+    it('holds the job bid fee inside the locked transaction and returns the new balance', async () => {
       const { prisma, gateway, wallets, service } = setup();
 
-      const created = await service.create({ ...dto, note: 'Call me on 0300-7654321' });
+      const created = await service.create({ ...dto, note: 'Can come tomorrow at 5' });
 
       expect(prisma.$queryRaw).toHaveBeenCalledTimes(1); // FOR UPDATE row lock on the job
       const data = prisma.bid.create.mock.calls[0][0].data;
       expect(data.feeCoins).toBe(15);
-      expect(data.note).not.toContain('0300-7654321');
-      expect(wallets.charge).toHaveBeenCalledWith(prisma, 'provider-1', 15, 'BID_FEE', expect.objectContaining({ bidId: 'bid-1', jobId: 'job-1' }));
+      expect(data.note).toBe('Can come tomorrow at 5');
+      expect(wallets.charge).toHaveBeenCalledWith(prisma, 'provider-1', 15, 'BID_HOLD', expect.objectContaining({ bidId: 'bid-1', jobId: 'job-1' }));
       expect(created.walletBalance).toBe(85);
       expect(created.status).toBe('PENDING');
       expect(created.price).toBe(1200);
       expect(created.provider.name).toBe('Rafiq Ahmed');
       expect(created).not.toHaveProperty('providerPhone');
       expect(gateway.emitBidPlaced).toHaveBeenCalledWith('seeker-1', expect.objectContaining({ id: 'bid-1', jobId: 'job-1' }));
+    });
+
+    it('a note with contact details is blocked (422), recorded, and no offer is made or charged', async () => {
+      const { prisma, gateway, wallets, service } = setup();
+
+      expect(await codeOf(service.create({ ...dto, note: 'Call me on 0300-7654321' }))).toEqual({
+        status: 422,
+        code: 'CONTACT_BLOCKED',
+      });
+      expect(prisma.contactViolation.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ userId: 'user-p', context: 'offer', action: 'WARNED' }),
+      });
+      expect(prisma.bid.create).not.toHaveBeenCalled();
+      expect(wallets.charge).not.toHaveBeenCalled();
+      expect(gateway.emitBidPlaced).not.toHaveBeenCalled();
+    });
+
+    it('a provider whose chat is paused cannot make offers (403 CHAT_PAUSED)', async () => {
+      const { prisma, service } = setup();
+      prisma.user.findUnique.mockResolvedValueOnce({ chatPausedUntil: new Date(Date.now() + 3_600_000) });
+
+      expect(await codeOf(service.create(dto))).toEqual({ status: 403, code: 'CHAT_PAUSED' });
+      expect(prisma.bid.create).not.toHaveBeenCalled();
     });
 
     it('rejects an unknown provider, an inactive provider and an unknown job', async () => {
@@ -228,17 +259,23 @@ describe('BidsService', () => {
       });
     });
 
-    it('the provider phone is shown only to the seeker, and only once contact is unlocked', async () => {
+    it('the provider phone is shown only to the seeker, only after hire, and only while the reveal is active', async () => {
       const { prisma, service } = setup();
       prisma.bid.findMany.mockResolvedValue([
         bidRow({ id: 'locked' }),
+        // An old "shared" marker no longer unlocks anything: numbers only after hire.
         bidRow({ id: 'shared', contactSharedAt: new Date() }),
         bidRow({ id: 'hired', status: 'ACCEPTED' }),
+        bidRow({ id: 'hired-expired', status: 'ACCEPTED', providerId: 'provider-2' }),
+      ]);
+      prisma.contactReveal.findMany.mockResolvedValue([
+        { seekerId: 'seeker-1', providerId: 'provider-1', expiresAt: new Date(Date.now() + 86_400_000) },
+        { seekerId: 'seeker-1', providerId: 'provider-2', expiresAt: new Date(Date.now() - 1000) },
       ]);
 
       const forSeeker = await service.findAll(listBidsSchema.parse({}), seeker);
-      expect(forSeeker.map((b) => b.providerPhone)).toEqual([undefined, '0311-2222222', '0311-2222222']);
-      expect(forSeeker.map((b) => b.contactUnlocked)).toEqual([false, true, true]);
+      expect(forSeeker.map((b) => b.providerPhone)).toEqual([undefined, undefined, '0311-2222222', undefined]);
+      expect(forSeeker.map((b) => b.contactUnlocked)).toEqual([false, false, true, false]);
 
       const forProvider = await service.findAll(listBidsSchema.parse({}), provider);
       expect(forProvider.every((b) => b.providerPhone === undefined)).toBe(true);
@@ -246,7 +283,8 @@ describe('BidsService', () => {
 
     it('findOne hides a bid from anyone but its seeker, its provider or an admin', async () => {
       const { prisma, service } = setup();
-      prisma.bid.findUnique.mockResolvedValue(bidRow({ contactSharedAt: new Date() }));
+      prisma.bid.findUnique.mockResolvedValue(bidRow({ status: 'ACCEPTED' }));
+      prisma.contactReveal.findMany.mockResolvedValue([{ seekerId: 'seeker-1', providerId: 'provider-1', expiresAt: null }]);
 
       await expect(service.findOne('bid-1', otherSeeker)).rejects.toBeInstanceOf(NotFoundException);
       await expect(service.findOne('bid-1', otherProvider)).rejects.toBeInstanceOf(NotFoundException);
@@ -257,20 +295,32 @@ describe('BidsService', () => {
   });
 
   describe('update / withdraw', () => {
-    it('update masks the note and emits bid.updated to the seeker', async () => {
+    it('update saves a clean note and emits bid.updated to the seeker', async () => {
       const { prisma, gateway, service } = setup();
       prisma.bid.findUnique.mockResolvedValue(bidRow());
       prisma.bid.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => bidRow(data));
 
-      const updated = await service.update('bid-1', { providerId: 'provider-1', price: 900, note: 'ring 0300-7654321' });
+      const updated = await service.update('bid-1', { providerId: 'provider-1', price: 900, note: 'Parts included' });
 
-      expect(prisma.bid.update.mock.calls[0][0].data.note).not.toContain('0300-7654321');
+      expect(prisma.bid.update.mock.calls[0][0].data.note).toBe('Parts included');
       expect(updated.price).toBe(900);
       expect(gateway.emitBidUpdated).toHaveBeenCalledWith(
         'seeker-1',
         expect.objectContaining({ jobId: 'job-1', bidId: 'bid-1', id: 'bid-1', price: 900 }),
       );
       expect(gateway.emitBidPlaced).not.toHaveBeenCalled();
+    });
+
+    it('update blocks a note with contact details (422) and changes nothing', async () => {
+      const { prisma, gateway, service } = setup();
+      prisma.bid.findUnique.mockResolvedValue(bidRow());
+
+      expect(await codeOf(service.update('bid-1', { providerId: 'provider-1', note: 'ring 0300-7654321' }))).toEqual({
+        status: 422,
+        code: 'CONTACT_BLOCKED',
+      });
+      expect(prisma.bid.update).not.toHaveBeenCalled();
+      expect(gateway.emitBidUpdated).not.toHaveBeenCalled();
     });
 
     it('only the owning provider can change a bid, and only while pending', async () => {
@@ -291,25 +341,33 @@ describe('BidsService', () => {
       expect(gateway.emitBidUpdated).not.toHaveBeenCalled();
     });
 
-    it('withdraw marks the bid WITHDRAWN without refunding the fee', async () => {
+    it('withdraw marks the bid WITHDRAWN and releases the held coins in the same transaction', async () => {
       const { prisma, gateway, wallets, service } = setup();
       prisma.bid.findUnique.mockResolvedValue(bidRow());
-      prisma.bid.findUniqueOrThrow.mockResolvedValue(bidRow({ status: 'WITHDRAWN' }));
+      prisma.bid.findUniqueOrThrow
+        .mockResolvedValueOnce(bidRow({ status: 'WITHDRAWN' }))
+        .mockResolvedValue(bidRow({ status: 'WITHDRAWN', feeRefundedAt: new Date() }));
 
       const withdrawn = await service.withdraw('bid-1', 'provider-1');
 
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
       expect(prisma.bid.updateMany).toHaveBeenCalledWith({ where: { id: 'bid-1', status: 'PENDING' }, data: { status: 'WITHDRAWN' } });
+      expect(wallets.releaseBidFee).toHaveBeenCalledWith(
+        prisma,
+        expect.objectContaining({ id: 'bid-1', providerId: 'provider-1', feeCoins: 15 }),
+        expect.any(String),
+      );
       expect(withdrawn.status).toBe('WITHDRAWN');
-      expect(withdrawn.feeRefunded).toBe(false);
-      expect(wallets.refundBidFee).not.toHaveBeenCalled();
+      expect(withdrawn.feeRefunded).toBe(true);
       expect(gateway.emitBidUpdated).toHaveBeenCalledWith('seeker-1', expect.objectContaining({ bidId: 'bid-1', status: 'WITHDRAWN' }));
     });
 
     it('withdraw loses a race to an award cleanly (409)', async () => {
-      const { prisma, service } = setup();
+      const { prisma, wallets, service } = setup();
       prisma.bid.findUnique.mockResolvedValue(bidRow());
       prisma.bid.updateMany.mockResolvedValue({ count: 0 });
       await expect(service.withdraw('bid-1', 'provider-1')).rejects.toBeInstanceOf(ConflictException);
+      expect(wallets.releaseBidFee).not.toHaveBeenCalled();
     });
   });
 });

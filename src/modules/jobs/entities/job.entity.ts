@@ -33,6 +33,8 @@ export interface JobEntity {
   bidCount?: number;
   /** Bids still open before the cap is reached. */
   bidsLeft?: number;
+  /** For the customer: open offers that came in since they last looked. */
+  newOfferCount?: number;
   /** For a provider viewer: their own bid on this job, if any. */
   myBid?: { id: string; status: string; price: number; contactUnlocked: boolean } | null;
 }
@@ -44,6 +46,13 @@ type JobRow = Job & {
 
 export interface JobViewExtras {
   showSeekerPhone?: boolean;
+  /**
+   * False for a provider who is not hired: no address, and the pin
+   * rounded to about 1 km (the area, for distance), so the customer's
+   * home is not shown to everyone who sees the job. Default true.
+   */
+  exactPlace?: boolean;
+  newOfferCount?: number;
   bidCount?: number;
   maxBids?: number;
   myBid?: JobEntity['myBid'];
@@ -63,9 +72,9 @@ export function toJobEntity(job: JobRow, extras: JobViewExtras = {}): JobEntity 
     title: job.title,
     description: job.description,
     originalText: job.originalText,
-    address: job.address,
-    latitude: job.latitude,
-    longitude: job.longitude,
+    address: extras.exactPlace === false ? '' : job.address,
+    latitude: extras.exactPlace === false ? roughCoord(job.latitude) : job.latitude,
+    longitude: extras.exactPlace === false ? roughCoord(job.longitude) : job.longitude,
     locationName: job.locationName ?? '',
     budgetMin: job.budgetMin,
     budgetMax: job.budgetMax,
@@ -86,5 +95,11 @@ export function toJobEntity(job: JobRow, extras: JobViewExtras = {}): JobEntity 
         }
       : {}),
     ...(extras.myBid !== undefined ? { myBid: extras.myBid } : {}),
+    ...(extras.newOfferCount !== undefined ? { newOfferCount: extras.newOfferCount } : {}),
   };
+}
+
+/** Two decimals: about 1.1 km, enough for distance, not for a doorstep. */
+function roughCoord(value: number): number {
+  return Math.round(value * 100) / 100;
 }

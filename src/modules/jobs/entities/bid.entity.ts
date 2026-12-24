@@ -40,13 +40,19 @@ export interface BidEntity {
   note: string;
   visitFee: number;
   status: BidStatus;
-  /** Coins the provider paid to place this bid. */
+  /** Coins held for this offer: taken only if the customer hires it, given back otherwise. */
   feeCoins: number;
   feeRefunded: boolean;
-  /** True once the seeker shared their number with this bidder, or awarded the bid. */
+  /** True once the held coins were taken because this offer was hired. */
+  feeCharged: boolean;
+  /** True once the customer hired this offer (and the number is still in its visible window). */
   contactUnlocked: boolean;
-  /** The provider's real phone, only for the seeker and only once unlocked. */
+  /** The provider's real phone, only for the seeker and only once hired. */
   providerPhone?: string;
+  /** The chat about this offer, once the customer started one. */
+  conversationId: string | null;
+  /** For the customer: made after they last looked at the offers. */
+  isNew?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -73,18 +79,28 @@ type BidRow = Bid & {
   };
 };
 
+// Numbers are shown only after hire: the hire is what the provider pays for.
+export function isBidContactUnlocked(bid: { status: BidStatus }): boolean {
+  return bid.status === 'ACCEPTED';
+}
+
+export interface BidViewOptions {
+  showProviderPhone?: boolean;
+  /** False once the pair's contact window (contactVisibilityDays) has ended. */
+  contactActive?: boolean;
+  conversationId?: string | null;
+  isNew?: boolean;
+}
+
 // Converts a database row (with its provider listing + profile rows
 // and resolved subcategory names) into the shape the API returns.
-export function isBidContactUnlocked(bid: { status: BidStatus; contactSharedAt: Date | null }): boolean {
-  return bid.status === 'ACCEPTED' || bid.contactSharedAt !== null;
-}
 
 export function toBidEntity(
   bid: BidRow,
   subcategoryNamesById: Map<string, string> = new Map(),
-  options: { showProviderPhone?: boolean } = {},
+  options: BidViewOptions = {},
 ): BidEntity {
-  const contactUnlocked = isBidContactUnlocked(bid);
+  const contactUnlocked = isBidContactUnlocked(bid) && options.contactActive !== false;
   const categories: BidProviderCategory[] = [...bid.provider.providerServices]
     .sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary))
     .map((row) => ({
@@ -123,10 +139,13 @@ export function toBidEntity(
     status: bid.status,
     feeCoins: bid.feeCoins,
     feeRefunded: bid.feeRefundedAt !== null,
+    feeCharged: bid.feeChargedAt !== null,
     contactUnlocked,
     ...(options.showProviderPhone && contactUnlocked && bid.provider.user.phone
       ? { providerPhone: bid.provider.user.phone }
       : {}),
+    conversationId: options.conversationId ?? null,
+    ...(options.isNew !== undefined ? { isNew: options.isNew } : {}),
     createdAt: bid.createdAt,
     updatedAt: bid.updatedAt,
   };

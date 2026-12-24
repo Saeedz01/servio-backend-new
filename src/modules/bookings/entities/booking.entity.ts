@@ -1,3 +1,4 @@
+import { maskContacts } from '../../../common/contact-screening.js';
 import type { Booking, BookingStatus, Service } from '@prisma/client';
 import { CONTACT_UNLOCK_TOKEN_COST } from '../../../common/contact-unlock-cost.js';
 
@@ -160,16 +161,22 @@ export function toBookingEntity(
       contactUnlocked: row.contactUnlocked,
       contactExpiresAt: row.contactExpiresAt ?? null,
     });
+  const isSeeker = viewer?.seekerId !== undefined && viewer.seekerId === row.seekerId;
+  // Only a provider viewer is limited; admins and the customer see it all.
+  const placeHidden = !isSeeker && viewer?.providerId !== undefined && !unlocked;
   const entity: BookingEntity = {
     id: row.id,
     seekerId: row.seekerId,
     serviceId: row.serviceId,
     categoryId: row.categoryId ?? null,
-    address: row.address,
-    lat: row.lat,
-    lng: row.lng,
+    // The provider sees the customer's address and exact pin only once
+    // they accepted (and the contact window is open); before that, the
+    // area and a pin rounded to about 1 km. The customer always sees theirs.
+    address: placeHidden ? '' : row.address,
+    lat: placeHidden ? Math.round(row.lat * 100) / 100 : row.lat,
+    lng: placeHidden ? Math.round(row.lng * 100) / 100 : row.lng,
     locationName: row.locationName ?? '',
-    note: row.note,
+    note: maskContacts(row.note),
     neededAt: row.neededAt,
     status: row.status,
     contactUnlocked: row.contactUnlocked,

@@ -55,6 +55,8 @@ export function toCoinTransactionEntity(
 export interface WalletHistoryEntity {
   providerId: string;
   balance: number;
+  /** Coins held for offers the customer has not decided on yet (not in balance). */
+  heldCoins: number;
   entries: CoinTransactionEntity[];
 }
 

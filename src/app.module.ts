@@ -5,7 +5,8 @@ import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { createObserveModule } from '@nestjs/observe';
 import { IdentityInterceptor } from './common/auth/identity.interceptor.js';
 import { AuthModule } from './modules/auth/auth.module.js';
-import { SpeechModule } from './modules/speech/speech.module.js';
+import { AiLayerModule } from './modules/ai/ai.module.js';
+import { ContactGuardModule } from './modules/contact-guard/contact-guard.module.js';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { PrismaModule } from './prisma/prisma.module.js';
@@ -83,7 +84,8 @@ function requiredSecret(name: string): string {
     SettingsModule,
     ProviderServicesModule,
     AdminModule,
-    SpeechModule,
+    ContactGuardModule,
+    AiLayerModule,
   ],
   controllers: [AppController],
   providers: [

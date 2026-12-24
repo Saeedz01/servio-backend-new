@@ -1,4 +1,4 @@
-import type { Message } from '@prisma/client';
+import type { Message, MessageKind } from '@prisma/client';
 
 // What the API returns for a message: the database row, plus the
 // sender's name when it was loaded. No phone numbers, ever.
@@ -6,7 +6,11 @@ export interface MessageEntity {
   id: string;
   conversationId: string;
   senderId: string;
+  /** For a voice note: what was said, written out. */
   body: string;
+  kind: MessageKind;
+  /** Voice note length; play it from GET /conversations/messages/:id/audio. */
+  audioSeconds: number | null;
   isRead: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -24,6 +28,8 @@ export function toMessageEntity(row: MessageRow): MessageEntity {
     conversationId: row.conversationId,
     senderId: row.senderId,
     body: row.body,
+    kind: row.kind ?? 'TEXT',
+    audioSeconds: row.audioSeconds ?? null,
     isRead: row.isRead,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,

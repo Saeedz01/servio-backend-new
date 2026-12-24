@@ -21,6 +21,26 @@ export const DIGIT_WORDS: ReadonlyMap<string, string> = new Map(
   ).flatMap(([digit, words]) => words.split(' ').map((w) => [w, digit] as const)),
 );
 
+/**
+ * Tens, spoken: "pachas" -> 50, "fifty" -> 50. "fifty five" folds to 55
+ * (contact-screening.ts); Urdu's own words for 21-99 are not listed.
+ */
+export const TENS_WORDS: ReadonlyMap<string, string> = new Map(
+  (
+    [
+      ['10', 'ten das دس'],
+      ['20', 'twenty bees bis بیس'],
+      ['30', 'thirty tees tis تیس'],
+      ['40', 'forty fourty chalees chalis چالیس'],
+      ['50', 'fifty pachas pachaas پچاس'],
+      ['60', 'sixty saath sath ساٹھ'],
+      ['70', 'seventy sattar ستر'],
+      ['80', 'eighty assi assee اسی'],
+      ['90', 'ninety nabbe nabbay nawway نوے'],
+    ] as const
+  ).flatMap(([digits, words]) => words.split(' ').map((w) => [w, digits] as const)),
+);
+
 /** "double five" -> 55, "triple seven" -> 777. */
 export const MULTIPLIER_WORDS: ReadonlyMap<string, number> = new Map([
   ['double', 2],

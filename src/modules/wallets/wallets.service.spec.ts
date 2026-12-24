@@ -21,7 +21,7 @@ function makePrismaMock() {
       findMany: vi.fn(),
     },
     coinTransaction: { create: vi.fn(), findMany: vi.fn() },
-    bid: { updateMany: vi.fn() },
+    bid: { updateMany: vi.fn(), aggregate: vi.fn().mockResolvedValue({ _sum: { feeCoins: null } }) },
     job: { findMany: vi.fn() },
     topUpRequest: {
       count: vi.fn(),
@@ -129,33 +129,77 @@ describe('WalletsService', () => {
     });
   });
 
-  it('refundBidFee: refunds once; a second call returns 0 and credits nothing', async () => {
+  it('releaseBidFee: releases the hold once; a second call returns 0 and credits nothing', async () => {
     const { prisma, service, tx } = setup();
     const bid = { id: 'bid-1', providerId: PROVIDER, jobId: 'job-1', feeCoins: 15 };
     prisma.$queryRaw.mockResolvedValue([{ balance: 100 }]);
     prisma.bid.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
 
-    await expect(service.refundBidFee(tx, bid, 'Job cancelled')).resolves.toBe(15);
-    await expect(service.refundBidFee(tx, bid, 'Job cancelled')).resolves.toBe(0);
+    await expect(service.releaseBidFee(tx, bid, 'Job cancelled')).resolves.toBe(15);
+    await expect(service.releaseBidFee(tx, bid, 'Job cancelled')).resolves.toBe(0);
 
     expect(prisma.bid.updateMany).toHaveBeenCalledWith({
-      where: { id: 'bid-1', feeRefundedAt: null },
+      where: { id: 'bid-1', feeRefundedAt: null, feeChargedAt: null },
       data: { feeRefundedAt: expect.any(Date) },
     });
     expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
     expect(prisma.coinTransaction.create).toHaveBeenCalledTimes(1);
     expect(prisma.coinTransaction.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({ type: 'REFUND', delta: 15, bidId: 'bid-1', jobId: 'job-1' }),
+      data: expect.objectContaining({ type: 'HOLD_RELEASE', delta: 15, bidId: 'bid-1', jobId: 'job-1' }),
     });
   });
 
-  it('refundBidFee: a free bid refunds nothing', async () => {
+  it('releaseBidFee: a free bid releases nothing', async () => {
     const { prisma, service, tx } = setup();
 
     await expect(
-      service.refundBidFee(tx, { id: 'bid-1', providerId: PROVIDER, jobId: 'job-1', feeCoins: 0 }, 'x'),
+      service.releaseBidFee(tx, { id: 'bid-1', providerId: PROVIDER, jobId: 'job-1', feeCoins: 0 }, 'x'),
     ).resolves.toBe(0);
     expect(prisma.bid.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('captureBidHold: marks the hold charged and records a 0-coin HIRE_FEE row; a later release is a no-op', async () => {
+    const { prisma, service, tx } = setup();
+    const bid = { id: 'bid-1', providerId: PROVIDER, jobId: 'job-1', feeCoins: 15 };
+    prisma.bid.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+    prisma.providerTokenWallet.findUnique.mockResolvedValue(walletRow(85));
+
+    await service.captureBidHold(tx, bid);
+
+    expect(prisma.bid.updateMany).toHaveBeenCalledWith({
+      where: { id: 'bid-1', feeRefundedAt: null, feeChargedAt: null },
+      data: { feeChargedAt: expect.any(Date) },
+    });
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    expect(prisma.coinTransaction.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ type: 'HIRE_FEE', delta: 0, balanceAfter: 85, bidId: 'bid-1', jobId: 'job-1' }),
+    });
+
+    // The guard (feeChargedAt null) no longer matches: nothing is given back.
+    await expect(service.releaseBidFee(tx, bid, 'Job cancelled')).resolves.toBe(0);
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    expect(prisma.coinTransaction.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('captureBidHold: a hold already released is not captured', async () => {
+    const { prisma, service, tx } = setup();
+    prisma.bid.updateMany.mockResolvedValue({ count: 0 });
+
+    await service.captureBidHold(tx, { id: 'bid-1', providerId: PROVIDER, jobId: 'job-1', feeCoins: 15 });
+
+    expect(prisma.coinTransaction.create).not.toHaveBeenCalled();
+  });
+
+  it('heldCoins: sums the fees of pending, unsettled offers', async () => {
+    const { prisma, service } = setup();
+    prisma.bid.aggregate.mockResolvedValueOnce({ _sum: { feeCoins: 30 } }).mockResolvedValueOnce({ _sum: { feeCoins: null } });
+
+    await expect(service.heldCoins(PROVIDER)).resolves.toBe(30);
+    await expect(service.heldCoins(PROVIDER)).resolves.toBe(0);
+    expect(prisma.bid.aggregate).toHaveBeenCalledWith({
+      where: { providerId: PROVIDER, status: 'PENDING', feeRefundedAt: null, feeChargedAt: null },
+      _sum: { feeCoins: true },
+    });
   });
 
   it('createForProvider: creates a 0-balance wallet then credits the welcome bonus', async () => {
@@ -186,12 +230,13 @@ describe('WalletsService', () => {
     expect(prisma.coinTransaction.create).not.toHaveBeenCalled();
   });
 
-  it('historyForProvider: reads the coin ledger, newest first, with job titles', async () => {
+  it('historyForProvider: reads the coin ledger, newest first, with job titles and held coins', async () => {
     const { prisma, service } = setup();
     prisma.providerTokenWallet.findUnique.mockResolvedValue(walletRow(85));
+    prisma.bid.aggregate.mockResolvedValue({ _sum: { feeCoins: 15 } });
     const base = { bookingId: null, topUpId: null, providerId: PROVIDER, createdById: null, note: '' };
     prisma.coinTransaction.findMany.mockResolvedValue([
-      { ...base, id: 't2', type: 'BID_FEE', delta: -15, balanceAfter: 85, jobId: 'job-1', bidId: 'bid-1', createdAt: new Date() },
+      { ...base, id: 't2', type: 'BID_HOLD', delta: -15, balanceAfter: 85, jobId: 'job-1', bidId: 'bid-1', createdAt: new Date() },
       { ...base, id: 't1', type: 'WELCOME_BONUS', delta: 100, balanceAfter: 100, jobId: null, bidId: null, createdAt: new Date() },
     ]);
     prisma.job.findMany.mockResolvedValue([{ id: 'job-1', title: 'Fan lagwana' }]);
@@ -199,8 +244,9 @@ describe('WalletsService', () => {
     const history = await service.historyForProvider(PROVIDER);
 
     expect(history.balance).toBe(85);
+    expect(history.heldCoins).toBe(15);
     expect(history.entries.map((e) => [e.type, e.delta, e.jobTitle])).toEqual([
-      ['BID_FEE', -15, 'Fan lagwana'],
+      ['BID_HOLD', -15, 'Fan lagwana'],
       ['WELCOME_BONUS', 100, undefined],
     ]);
     expect(prisma.coinTransaction.findMany).toHaveBeenCalledWith(
