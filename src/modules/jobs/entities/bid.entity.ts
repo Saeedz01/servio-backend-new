@@ -40,6 +40,13 @@ export interface BidEntity {
   note: string;
   visitFee: number;
   status: BidStatus;
+  /** Coins the provider paid to place this bid. */
+  feeCoins: number;
+  feeRefunded: boolean;
+  /** True once the seeker shared their number with this bidder, or awarded the bid. */
+  contactUnlocked: boolean;
+  /** The provider's real phone, only for the seeker and only once unlocked. */
+  providerPhone?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -55,7 +62,7 @@ type BidRow = Bid & {
     locationName?: string;
     lat?: number;
     lng?: number;
-    user: { name: string };
+    user: { name: string; phone?: string };
     providerServices: {
       categoryId: string;
       isPrimary: boolean;
@@ -68,10 +75,16 @@ type BidRow = Bid & {
 
 // Converts a database row (with its provider listing + profile rows
 // and resolved subcategory names) into the shape the API returns.
+export function isBidContactUnlocked(bid: { status: BidStatus; contactSharedAt: Date | null }): boolean {
+  return bid.status === 'ACCEPTED' || bid.contactSharedAt !== null;
+}
+
 export function toBidEntity(
   bid: BidRow,
   subcategoryNamesById: Map<string, string> = new Map(),
+  options: { showProviderPhone?: boolean } = {},
 ): BidEntity {
+  const contactUnlocked = isBidContactUnlocked(bid);
   const categories: BidProviderCategory[] = [...bid.provider.providerServices]
     .sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary))
     .map((row) => ({
@@ -108,6 +121,12 @@ export function toBidEntity(
     note: bid.note,
     visitFee: bid.visitFee,
     status: bid.status,
+    feeCoins: bid.feeCoins,
+    feeRefunded: bid.feeRefundedAt !== null,
+    contactUnlocked,
+    ...(options.showProviderPhone && contactUnlocked && bid.provider.user.phone
+      ? { providerPhone: bid.provider.user.phone }
+      : {}),
     createdAt: bid.createdAt,
     updatedAt: bid.updatedAt,
   };

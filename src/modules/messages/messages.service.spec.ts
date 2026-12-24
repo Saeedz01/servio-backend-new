@@ -2,6 +2,7 @@ import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { MessagesService } from './messages.service.js';
 import type { PrismaService } from '../../prisma/prisma.service.js';
 import type { ServioGateway } from '../../realtime/servio.gateway.js';
+import { createMessageSchema } from './dto/create-message.dto.js';
 
 // A fake PrismaService: every database method is a vi.fn() the test
 // controls. No real database is touched.
@@ -10,7 +11,7 @@ function makePrismaMock() {
     user: { findUnique: vi.fn(), update: vi.fn() },
     provider: { findUnique: vi.fn() },
     conversation: { findMany: vi.fn(), findUnique: vi.fn() },
-    contactReveal: { findMany: vi.fn() },
+    contactReveal: { findMany: vi.fn(), findUnique: vi.fn().mockResolvedValue(null) },
     message: { findMany: vi.fn(), create: vi.fn(), updateMany: vi.fn() },
     userReport: { count: vi.fn().mockResolvedValue(0) },
     suspensionHistory: { create: vi.fn() },
@@ -30,7 +31,7 @@ function conversationRow(overrides: Record<string, unknown> = {}) {
     providerId: 'provider-1',
     createdAt: new Date(),
     updatedAt: new Date(),
-    booking: { id: 'booking-1', status: 'ACCEPTED', contactUnlocked: true },
+    booking: { id: 'booking-1', status: 'ACCEPTED', contactUnlocked: true, contactExpiresAt: null },
     // The gate reads the seeker's suspension fields and role from
     // the conversation load; nulls here mean "not suspended".
     seeker: {
@@ -148,7 +149,7 @@ describe('MessagesService', () => {
     const gateway = makeGatewayMock();
     prisma.conversation.findUnique.mockResolvedValue(
       conversationRow({
-        booking: { id: 'booking-1', status: 'ACCEPTED', contactUnlocked: true },
+        booking: { id: 'booking-1', status: 'ACCEPTED', contactUnlocked: true, contactExpiresAt: null },
       }),
     );
     prisma.message.create.mockResolvedValue(messageRow());
@@ -164,6 +165,42 @@ describe('MessagesService', () => {
 
     expect(created.body).toBe('Hello');
     expect(prisma.message.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('createMessage: phone numbers pass through while the booking unlock is active, and are masked once it expires', async () => {
+    const prisma = makePrismaMock();
+    prisma.message.create.mockImplementation(async ({ data }: { data: { body: string } }) =>
+      messageRow({ body: data.body }),
+    );
+    const service = new MessagesService(prisma as unknown as PrismaService);
+    const body = 'Call me on 03001234567';
+
+    prisma.conversation.findUnique.mockResolvedValue(
+      conversationRow({
+        booking: {
+          id: 'booking-1',
+          status: 'ACCEPTED',
+          contactUnlocked: true,
+          contactExpiresAt: new Date(Date.now() + 60_000),
+        },
+      }),
+    );
+    const live = await service.createMessage('conversation-1', { senderId: 'seeker-1', body });
+    expect(live.body).toBe(body);
+
+    prisma.conversation.findUnique.mockResolvedValue(
+      conversationRow({
+        booking: {
+          id: 'booking-1',
+          status: 'ACCEPTED',
+          contactUnlocked: true,
+          contactExpiresAt: new Date(Date.now() - 1000),
+        },
+      }),
+    );
+    const expired = await service.createMessage('conversation-1', { senderId: 'provider-user-1', body });
+    expect(expired.body).not.toContain('03001234567');
+    expect(expired.body).toContain('Call me');
   });
 
   it('createMessage: allows messages in a job conversation, which has no booking to lock it', async () => {
@@ -187,6 +224,47 @@ describe('MessagesService', () => {
 
     expect(created.body).toBe('Hello');
     expect(gateway.emitMessageCreated).toHaveBeenCalledWith('provider-user-1', created);
+  });
+
+  it('createMessage: in a job conversation, contacts are masked unless the pair has an active contact reveal', async () => {
+    const prisma = makePrismaMock();
+    prisma.conversation.findUnique.mockResolvedValue(
+      conversationRow({ bookingId: null, jobId: 'job-1', booking: null }),
+    );
+    prisma.message.create.mockImplementation(async ({ data }: { data: { body: string } }) =>
+      messageRow({ body: data.body }),
+    );
+    const service = new MessagesService(prisma as unknown as PrismaService);
+    const body = 'My number is 03001234567';
+
+    // No reveal row: the number is masked.
+    const noReveal = await service.createMessage('conversation-1', { senderId: 'seeker-1', body });
+    expect(noReveal.body).not.toContain('03001234567');
+    expect(prisma.contactReveal.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { seekerId_providerId: { seekerId: 'seeker-1', providerId: 'provider-1' } },
+      }),
+    );
+
+    // Expired reveal: still masked.
+    prisma.contactReveal.findUnique.mockResolvedValue({ expiresAt: new Date(Date.now() - 1000) });
+    const expired = await service.createMessage('conversation-1', { senderId: 'seeker-1', body });
+    expect(expired.body).not.toContain('03001234567');
+
+    // Active (or open-ended) reveal: the number passes through.
+    prisma.contactReveal.findUnique.mockResolvedValue({ expiresAt: new Date(Date.now() + 60_000) });
+    const active = await service.createMessage('conversation-1', { senderId: 'seeker-1', body });
+    expect(active.body).toBe(body);
+    prisma.contactReveal.findUnique.mockResolvedValue({ expiresAt: null });
+    const openEnded = await service.createMessage('conversation-1', { senderId: 'provider-user-1', body });
+    expect(openEnded.body).toBe(body);
+  });
+
+  it('createMessageSchema: bodies are required and at most 2000 characters', () => {
+    const senderId = '11111111-1111-4111-8111-111111111111';
+    expect(createMessageSchema.safeParse({ senderId, body: 'x'.repeat(2000) }).success).toBe(true);
+    expect(createMessageSchema.safeParse({ senderId, body: 'x'.repeat(2001) }).success).toBe(false);
+    expect(createMessageSchema.safeParse({ senderId, body: '   ' }).success).toBe(false);
   });
 
   it('createMessage: blocks a non-party, and notifies only the other party', async () => {

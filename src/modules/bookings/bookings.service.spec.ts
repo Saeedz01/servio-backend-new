@@ -1,3 +1,4 @@
+import type { BookingStatus } from '@prisma/client';
 import {
   BadRequestException,
   ConflictException,
@@ -7,6 +8,11 @@ import {
 import { BookingsService } from './bookings.service.js';
 import type { PrismaService } from '../../prisma/prisma.service.js';
 import type { ServioGateway } from '../../realtime/servio.gateway.js';
+import type { AuthUser } from '../../common/auth/auth-user.js';
+import {
+  InsufficientCoinsException,
+  type WalletsService,
+} from '../wallets/wallets.service.js';
 import { createBookingSchema } from './dto/create-booking.dto.js';
 import {
   MASKED_PHONE,
@@ -20,9 +26,16 @@ function makePrismaMock() {
   return {
     user: { findUnique: vi.fn(), update: vi.fn() },
     service: { findUnique: vi.fn() },
+    serviceCategory: { findUnique: vi.fn().mockResolvedValue(null) },
     providerService: { findMany: vi.fn().mockResolvedValue([]) },
-    booking: { create: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
-    providerTokenWallet: { updateMany: vi.fn() },
+    booking: {
+      create: vi.fn(),
+      findMany: vi.fn(),
+      findUnique: vi.fn(),
+      findUniqueOrThrow: vi.fn(),
+      update: vi.fn(),
+      updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+    },
     conversation: { create: vi.fn() },
     userReport: { count: vi.fn().mockResolvedValue(0) },
     suspensionHistory: { create: vi.fn() },
@@ -30,6 +43,41 @@ function makePrismaMock() {
     $transaction: vi.fn(),
   };
 }
+
+// The coin ledger is WalletsService's job (covered by its own spec);
+// here we only check that accept charges the right fee in its
+// transaction, and what happens when the charge is refused.
+function makeWalletsMock() {
+  return { charge: vi.fn().mockResolvedValue(75) };
+}
+
+function makeService(
+  prisma: ReturnType<typeof makePrismaMock>,
+  gateway?: ReturnType<typeof makeGatewayMock>,
+  wallets: ReturnType<typeof makeWalletsMock> = makeWalletsMock(),
+) {
+  return new BookingsService(
+    prisma as unknown as PrismaService,
+    gateway as unknown as ServioGateway | undefined,
+    undefined,
+    undefined,
+    wallets as unknown as WalletsService,
+  );
+}
+
+function actor(overrides: Partial<AuthUser> = {}): AuthUser {
+  return {
+    id: 'seeker-1',
+    role: 'seeker',
+    providerId: null,
+    name: 'Ayesha',
+    phone: '0300-1111111',
+    status: 'ACTIVE',
+    ...overrides,
+  };
+}
+
+const page = { limit: 100, offset: 0 };
 
 function makeGatewayMock() {
   return {
@@ -51,9 +99,11 @@ function bookingRow(overrides: Record<string, unknown> = {}) {
     locationName: 'Depalpur',
     note: 'Fan repair',
     neededAt: new Date(),
-    status: 'PENDING',
+    status: 'PENDING' as BookingStatus,
     contactUnlocked: false,
     contactExpiresAt: null,
+    leadFeeCoins: 25,
+    budgetMax: 8000,
     createdAt: new Date(),
     updatedAt: new Date(),
     seeker: { id: 'seeker-1', name: 'Ayesha', phone: '0300-1111111' },
@@ -94,10 +144,7 @@ describe('BookingsService', () => {
     prisma.user.findUnique.mockResolvedValue(seekerUser());
     prisma.service.findUnique.mockResolvedValue({ id: 'service-1', status: 'ACTIVE' });
     prisma.booking.create.mockResolvedValue(bookingRow());
-    const service = new BookingsService(
-      prisma as unknown as PrismaService,
-      gateway as unknown as ServioGateway,
-    );
+    const service = makeService(prisma, gateway);
 
     const created = await service.create({
       seekerId: 'seeker-1',
@@ -110,6 +157,7 @@ describe('BookingsService', () => {
     });
 
     expect(created.status).toBe('PENDING');
+    expect(created.unlockTokenCost).toBe(0);
     expect(created.contactUnlocked).toBe(false);
     expect(created.seeker?.phone).toBe(MASKED_PHONE);
     expect(created.service?.providerPhone).toBe(MASKED_PHONE);
@@ -124,10 +172,7 @@ describe('BookingsService', () => {
     const prisma = makePrismaMock();
     const gateway = makeGatewayMock();
     prisma.user.findUnique.mockResolvedValue(seekerUser());
-    const service = new BookingsService(
-      prisma as unknown as PrismaService,
-      gateway as unknown as ServioGateway,
-    );
+    const service = makeService(prisma, gateway);
     const dto = {
       seekerId: 'seeker-1',
       serviceId: 'service-1',
@@ -155,10 +200,7 @@ describe('BookingsService', () => {
       ...seekerUser(),
       suspendedUntil: until,
     });
-    const service = new BookingsService(
-      prisma as unknown as PrismaService,
-      gateway as unknown as ServioGateway,
-    );
+    const service = makeService(prisma, gateway);
     const dto = {
       seekerId: 'seeker-1',
       serviceId: 'service-1',
@@ -193,30 +235,69 @@ describe('BookingsService', () => {
     });
   });
 
-  it('accept: spends 1 token atomically, unlocks, and creates the conversation', async () => {
+  it('create: stores budgetMax and the lead fee priced from it, and masks contact details in the note', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(seekerUser());
+    prisma.service.findUnique.mockResolvedValue({ id: 'service-1', status: 'ACTIVE', categoryId: 'cat-1' });
+    prisma.booking.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
+      bookingRow({ ...data, categoryId: null }),
+    );
+    const service = makeService(prisma);
+
+    const created = await service.create({
+      seekerId: 'seeker-1',
+      serviceId: 'service-1',
+      address: 'Depalpur',
+      lat: 30.66,
+      lng: 73.65,
+      locationName: 'Depalpur',
+      neededAt: new Date(),
+      budgetMax: 8000,
+      note: 'Fan repair, call me on 03001234567',
+    });
+
+    const data = prisma.booking.create.mock.calls[0][0].data as Record<string, unknown>;
+    // 8000 PKR falls in the default "up to 15000" tier: 25 coins.
+    expect(data.budgetMax).toBe(8000);
+    expect(data.leadFeeCoins).toBe(25);
+    expect(data.note).not.toContain('03001234567');
+    expect(created.leadFeeCoins).toBe(25);
+    expect(created.budgetMax).toBe(8000);
+    expect(prisma.serviceCategory.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 'cat-1' } }),
+    );
+  });
+
+  it('accept: claims the pending booking, charges the lead fee, unlocks, and creates the conversation', async () => {
     const prisma = makePrismaMock();
     const gateway = makeGatewayMock();
+    const wallets = makeWalletsMock();
     prisma.booking.findUnique.mockResolvedValue(bookingRow());
-    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 1 });
     prisma.booking.update.mockResolvedValue(bookingRow({ status: 'ACCEPTED', contactUnlocked: true }));
     prisma.conversation.create.mockResolvedValue({ id: 'conversation-1' });
     prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
-    const service = new BookingsService(
-      prisma as unknown as PrismaService,
-      gateway as unknown as ServioGateway,
-    );
+    const service = makeService(prisma, gateway, wallets);
 
     const accepted = await service.accept('booking-1', { providerId: 'provider-1' });
 
-    expect(prisma.providerTokenWallet.updateMany).toHaveBeenCalledWith({
-      where: { providerId: 'provider-1', balance: { gte: 1 } },
-      data: { balance: { decrement: 1 } },
+    expect(prisma.booking.updateMany).toHaveBeenCalledWith({
+      where: { id: 'booking-1', status: 'PENDING' },
+      data: { status: 'ACCEPTED' },
     });
+    expect(wallets.charge).toHaveBeenCalledTimes(1);
+    expect(wallets.charge).toHaveBeenCalledWith(
+      prisma,
+      'provider-1',
+      25,
+      'LEAD_FEE',
+      expect.objectContaining({ bookingId: 'booking-1' }),
+    );
     expect(prisma.conversation.create).toHaveBeenCalledWith({
       data: { bookingId: 'booking-1', seekerId: 'seeker-1', providerId: 'provider-1' },
     });
     expect(accepted.status).toBe('ACCEPTED');
     expect(accepted.contactUnlocked).toBe(true);
+    expect(accepted.unlockTokenCost).toBe(25);
     expect(accepted.seeker?.phone).toBe('0300-1111111');
     expect(accepted.service?.providerPhone).toBe('0300-2222222');
     expect(gateway.emitBookingAccepted).toHaveBeenCalledWith(
@@ -226,24 +307,62 @@ describe('BookingsService', () => {
     );
   });
 
-  it('accept: insufficient coins fails cleanly and the booking stays pending', async () => {
+  it('accept: a booking stored without a fee is charged the default tier fee', async () => {
     const prisma = makePrismaMock();
-    prisma.booking.findUnique.mockResolvedValue(bookingRow());
-    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 0 });
+    const wallets = makeWalletsMock();
+    prisma.booking.findUnique.mockResolvedValue(bookingRow({ leadFeeCoins: 0 }));
+    prisma.booking.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
+      bookingRow({ status: 'ACCEPTED', ...data }),
+    );
     prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
-    const service = new BookingsService(prisma as unknown as PrismaService);
+    const service = makeService(prisma, undefined, wallets);
+
+    const accepted = await service.accept('booking-1', { providerId: 'provider-1' });
+
+    // No budget, no category fee: the unknown-budget fee (15).
+    expect(wallets.charge).toHaveBeenCalledWith(prisma, 'provider-1', 15, 'LEAD_FEE', expect.anything());
+    expect(accepted.leadFeeCoins).toBe(15);
+    expect(accepted.unlockTokenCost).toBe(15);
+  });
+
+  it('accept: insufficient coins is a 402 and nothing after the charge runs (the booking stays pending)', async () => {
+    const prisma = makePrismaMock();
+    const gateway = makeGatewayMock();
+    const wallets = makeWalletsMock();
+    wallets.charge.mockRejectedValue(new InsufficientCoinsException(25, 3));
+    prisma.booking.findUnique.mockResolvedValue(bookingRow());
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = makeService(prisma, gateway, wallets);
+
+    const error = await service.accept('booking-1', { providerId: 'provider-1' }).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(InsufficientCoinsException);
+    expect((error as InsufficientCoinsException).getStatus()).toBe(402);
+    expect((error as InsufficientCoinsException).getResponse()).toMatchObject({ code: 'INSUFFICIENT_COINS' });
+    expect(prisma.booking.update).not.toHaveBeenCalled();
+    expect(prisma.conversation.create).not.toHaveBeenCalled();
+    expect(gateway.emitBookingAccepted).not.toHaveBeenCalled();
+  });
+
+  it('accept: losing the race to another accept is a 409 and charges nothing', async () => {
+    const prisma = makePrismaMock();
+    const wallets = makeWalletsMock();
+    prisma.booking.findUnique.mockResolvedValue(bookingRow());
+    prisma.booking.updateMany.mockResolvedValue({ count: 0 });
+    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
+    const service = makeService(prisma, undefined, wallets);
 
     await expect(service.accept('booking-1', { providerId: 'provider-1' })).rejects.toBeInstanceOf(
-      BadRequestException,
+      ConflictException,
     );
-    expect(prisma.booking.update).not.toHaveBeenCalled();
+    expect(wallets.charge).not.toHaveBeenCalled();
     expect(prisma.conversation.create).not.toHaveBeenCalled();
   });
 
   it('accept and decline: reject a missing booking, a foreign provider, and a non-pending booking', async () => {
     const prisma = makePrismaMock();
     prisma.booking.findUnique.mockResolvedValue(null);
-    const service = new BookingsService(prisma as unknown as PrismaService);
+    const service = makeService(prisma);
 
     await expect(service.accept('missing', { providerId: 'provider-1' })).rejects.toBeInstanceOf(
       NotFoundException,
@@ -274,10 +393,7 @@ describe('BookingsService', () => {
     const gateway = makeGatewayMock();
     prisma.booking.findUnique.mockResolvedValue(bookingRow());
     prisma.booking.update.mockResolvedValue(bookingRow({ status: 'DECLINED' }));
-    const service = new BookingsService(
-      prisma as unknown as PrismaService,
-      gateway as unknown as ServioGateway,
-    );
+    const service = makeService(prisma, gateway);
 
     const declined = await service.decline('booking-1', { providerId: 'provider-1' });
 
@@ -285,7 +401,7 @@ describe('BookingsService', () => {
     expect(declined.contactUnlocked).toBe(false);
     expect(declined.seeker?.phone).toBe(MASKED_PHONE);
     expect(declined.service?.providerPhone).toBe(MASKED_PHONE);
-    expect(prisma.providerTokenWallet.updateMany).not.toHaveBeenCalled();
+    expect(prisma.booking.updateMany).not.toHaveBeenCalled();
     expect(prisma.conversation.create).not.toHaveBeenCalled();
     expect(gateway.emitBookingDeclined).toHaveBeenCalledWith(
       'seeker-1',
@@ -297,9 +413,9 @@ describe('BookingsService', () => {
   it('findAll: masks phones on locked bookings', async () => {
     const prisma = makePrismaMock();
     prisma.booking.findMany.mockResolvedValue([bookingRow()]);
-    const service = new BookingsService(prisma as unknown as PrismaService);
+    const service = makeService(prisma);
 
-    const rows = await service.findAll({});
+    const rows = await service.findAll({ providerId: 'provider-1', ...page });
 
     expect(rows).toHaveLength(1);
     expect(rows[0].seeker?.phone).toBe(MASKED_PHONE);
@@ -321,7 +437,7 @@ describe('BookingsService', () => {
     prisma.booking.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
       bookingRow({ ...data, categoryId: data.categoryId ?? null }),
     );
-    const service = new BookingsService(prisma as unknown as PrismaService);
+    const service = makeService(prisma);
 
     const created = await service.create({
       seekerId: 'seeker-1',
@@ -351,7 +467,7 @@ describe('BookingsService', () => {
       status: 'ACTIVE',
     });
     prisma.providerService.findMany.mockResolvedValue([{ categoryId: 'cat-electrician' }]);
-    const service = new BookingsService(prisma as unknown as PrismaService);
+    const service = makeService(prisma);
 
     await expect(
       service.create({
@@ -375,7 +491,7 @@ describe('BookingsService', () => {
     prisma.booking.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
       bookingRow({ ...data, categoryId: null }),
     );
-    const service = new BookingsService(prisma as unknown as PrismaService);
+    const service = makeService(prisma);
 
     const created = await service.create({
       seekerId: 'seeker-1',
@@ -393,40 +509,102 @@ describe('BookingsService', () => {
     expect('categoryId' in data).toBe(false);
   });
 
-  it('findAll: exposes the derived wallet-history inputs — cost 1 once accepted, 0 otherwise', async () => {
+  it('findAll: unlockTokenCost is the lead fee once accepted, 0 otherwise', async () => {
     const prisma = makePrismaMock();
     const acceptedAt = new Date('2026-12-13T00:00:00.000Z');
     prisma.booking.findMany.mockResolvedValue([
-      bookingRow({ status: 'ACCEPTED', contactUnlocked: true, createdAt: acceptedAt }),
-      bookingRow({ id: 'booking-2', status: 'PENDING', contactUnlocked: false }),
+      bookingRow({ status: 'ACCEPTED', contactUnlocked: true, leadFeeCoins: 40, createdAt: acceptedAt }),
+      bookingRow({ id: 'booking-2', status: 'PENDING', contactUnlocked: false, leadFeeCoins: 25 }),
     ]);
-    const service = new BookingsService(prisma as unknown as PrismaService);
+    const service = makeService(prisma);
 
-    const rows = await service.findAll({});
+    const rows = await service.findAll({ seekerId: 'seeker-1', ...page });
 
-    expect(rows[0].unlockTokenCost).toBe(1);
-    expect(rows[0].contactUnlocked).toBe(true);
+    expect(rows[0].unlockTokenCost).toBe(40);
+    expect(rows[0].leadFeeCoins).toBe(40);
     expect(rows[0].createdAt).toEqual(acceptedAt);
     expect(rows[1].unlockTokenCost).toBe(0);
-    expect(rows[1].createdAt).toBeInstanceOf(Date);
+    expect(rows[1].leadFeeCoins).toBe(25);
   });
 
-  it('accept: the accepted booking carries unlockTokenCost 1, and the charge is still exactly 1', async () => {
+  it('findAll: requires a seeker/provider identity or admin, and pages with limit/offset', async () => {
+    const prisma = makePrismaMock();
+    prisma.booking.findMany.mockResolvedValue([]);
+    const service = makeService(prisma);
+
+    await expect(service.findAll({ ...page })).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.booking.findMany).not.toHaveBeenCalled();
+
+    await service.findAll({ asAdmin: true, limit: 20, offset: 40 });
+    expect(prisma.booking.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ take: 20, skip: 40 }),
+    );
+    await service.findAll({ providerId: 'provider-1', ...page });
+    expect(prisma.booking.findMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ service: { providerId: 'provider-1' } }),
+      }),
+    );
+  });
+
+  it('update: only the owning seeker (or an admin) can edit a pending request; status never changes and the note is masked', async () => {
     const prisma = makePrismaMock();
     prisma.booking.findUnique.mockResolvedValue(bookingRow());
-    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 1 });
-    prisma.booking.update.mockResolvedValue(bookingRow({ status: 'ACCEPTED', contactUnlocked: true }));
-    prisma.conversation.create.mockResolvedValue({ id: 'conversation-1' });
-    prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
-    const service = new BookingsService(prisma as unknown as PrismaService);
+    prisma.booking.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
+      bookingRow({ ...data }),
+    );
+    const service = makeService(prisma);
 
-    const accepted = await service.accept('booking-1', { providerId: 'provider-1' });
+    await expect(
+      service.update('booking-1', { address: 'Okara' }, actor({ id: 'seeker-2' })),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(prisma.booking.update).not.toHaveBeenCalled();
 
-    expect(accepted.unlockTokenCost).toBe(1);
-    expect(prisma.providerTokenWallet.updateMany).toHaveBeenCalledTimes(1);
-    expect(prisma.providerTokenWallet.updateMany).toHaveBeenCalledWith({
-      where: { providerId: 'provider-1', balance: { gte: 1 } },
-      data: { balance: { decrement: 1 } },
+    await service.update(
+      'booking-1',
+      { note: 'ring 03001234567', status: 'ACCEPTED' } as never,
+      actor(),
+    );
+    const data = prisma.booking.update.mock.calls[0][0].data as Record<string, unknown>;
+    expect('status' in data).toBe(false);
+    expect(data.note).not.toContain('03001234567');
+
+    await service.update('booking-1', { address: 'Okara' }, actor({ id: 'admin-1', role: 'admin' }));
+    expect(prisma.booking.update).toHaveBeenCalledTimes(2);
+
+    prisma.booking.findUnique.mockResolvedValue(bookingRow({ status: 'ACCEPTED' }));
+    await expect(service.update('booking-1', { address: 'Okara' }, actor())).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+  });
+
+  it('cancel and complete: seeker-owned transitions guarded by the current status', async () => {
+    const prisma = makePrismaMock();
+    prisma.booking.findUnique.mockResolvedValue(bookingRow());
+    prisma.booking.findUniqueOrThrow.mockResolvedValue(bookingRow({ status: 'CANCELLED' }));
+    const service = makeService(prisma);
+
+    await expect(service.cancel('booking-1', actor({ id: 'seeker-2' }))).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+    await expect(
+      service.complete('booking-1', actor({ id: 'provider-user-1', role: 'provider', providerId: 'provider-1' })),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(prisma.booking.updateMany).not.toHaveBeenCalled();
+
+    const cancelled = await service.cancel('booking-1', actor());
+    expect(cancelled.status).toBe('CANCELLED');
+    expect(prisma.booking.updateMany).toHaveBeenCalledWith({
+      where: { id: 'booking-1', status: { in: ['PENDING', 'ACCEPTED'] } },
+      data: { status: 'CANCELLED' },
+    });
+
+    // complete only from ACCEPTED: the conditional update matches nothing.
+    prisma.booking.updateMany.mockResolvedValue({ count: 0 });
+    await expect(service.complete('booking-1', actor())).rejects.toBeInstanceOf(ConflictException);
+    expect(prisma.booking.updateMany).toHaveBeenLastCalledWith({
+      where: { id: 'booking-1', status: { in: ['ACCEPTED'] } },
+      data: { status: 'COMPLETED' },
     });
   });
 
@@ -503,16 +681,12 @@ describe('BookingsService', () => {
       updatedBy: 'admin-1',
     });
     prisma.booking.findUnique.mockResolvedValue(bookingRow());
-    prisma.providerTokenWallet.updateMany.mockResolvedValue({ count: 1 });
     prisma.booking.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
       bookingRow({ status: 'ACCEPTED', ...data }),
     );
     prisma.conversation.create.mockResolvedValue({ id: 'conversation-1' });
     prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) => cb(prisma));
-    const service = new BookingsService(
-      prisma as unknown as PrismaService,
-      gateway as unknown as ServioGateway,
-    );
+    const service = makeService(prisma, gateway);
 
     const accepted = await service.accept('booking-1', { providerId: 'provider-1' });
 
@@ -580,7 +754,7 @@ describe('BookingsService', () => {
     prisma.booking.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
       bookingRow({ ...data, categoryId: data.categoryId ?? null }),
     );
-    const service = new BookingsService(prisma as unknown as PrismaService);
+    const service = makeService(prisma);
 
     const created = await service.create({
       seekerId: 'seeker-1',
@@ -607,7 +781,7 @@ describe('BookingsService', () => {
       status: 'ACTIVE',
       provider: { user: { status: 'SUSPENDED' } },
     });
-    const service = new BookingsService(prisma as unknown as PrismaService);
+    const service = makeService(prisma);
 
     await expect(
       service.create({
@@ -630,7 +804,7 @@ describe('BookingsService', () => {
     prisma.booking.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
       bookingRow({ ...data, categoryId: null }),
     );
-    const service = new BookingsService(prisma as unknown as PrismaService);
+    const service = makeService(prisma);
     const base = {
       seekerId: 'seeker-1',
       serviceId: 'service-1',
@@ -663,10 +837,10 @@ describe('BookingsService', () => {
   it('findAll: zero bookings is a successful empty list, not an error', async () => {
     const prisma = makePrismaMock();
     prisma.booking.findMany.mockResolvedValue([]);
-    const service = new BookingsService(prisma as unknown as PrismaService);
+    const service = makeService(prisma);
 
-    await expect(service.findAll({ providerId: 'provider-1' })).resolves.toEqual([]);
-    await expect(service.findAll({ seekerId: 'seeker-1' })).resolves.toEqual([]);
+    await expect(service.findAll({ providerId: 'provider-1', ...page })).resolves.toEqual([]);
+    await expect(service.findAll({ seekerId: 'seeker-1', ...page })).resolves.toEqual([]);
   });
 
   it('booking entity: exposes booking, service and provider coordinates for distance/map', () => {

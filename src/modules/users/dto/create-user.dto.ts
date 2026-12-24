@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { pkMobileSchema } from '../../../common/phone.js';
 import {
   providerListingRequiredSchema,
   serviceProfileAssignmentsSchema,
@@ -13,9 +14,9 @@ import {
 // providers; when present they are created in the SAME transaction.
 export const createUserSchema = z
   .object({
-    name: z.string().trim().min(1, 'Name is required.'),
-    phone: z.string().trim().min(7, 'Phone number looks too short.').max(20),
-    password: z.string().min(6, 'Password must be at least 6 characters.'),
+    name: z.string().trim().min(1, 'Name is required.').max(80, 'Name is too long.'),
+    phone: pkMobileSchema,
+    password: z.string().min(6, 'Password must be at least 6 characters.').max(128),
     role: z.enum(['admin', 'provider', 'seeker']).default('seeker'),
     profilePic: z.string().optional(),
     serviceProfile: z

@@ -43,6 +43,8 @@ export const createBookingSchema = z
       .max(500, 'Note must be at most 500 characters.')
       .optional(),
     neededAt: futureIsoDateTimeSchema('neededAt'),
+    // Seeker's budget: sets the coins the provider pays to accept.
+    budgetMax: z.number().int().min(100).max(10_000_000).optional(),
   })
   .superRefine((data, ctx) => {
     if (!isRealCoordinatePair(data.lat, data.lng)) {

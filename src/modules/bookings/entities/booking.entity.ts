@@ -96,6 +96,9 @@ export interface BookingEntity {
   // this is everything a client needs to derive the -1 wallet
   // history entry for an acceptance — there is no ledger table.
   unlockTokenCost: number;
+  // Coins the provider pays (or paid) to accept this request.
+  leadFeeCoins: number;
+  budgetMax: number | null;
   createdAt: Date;
   updatedAt: Date;
   seeker?: BookingSeekerSummary;
@@ -171,7 +174,9 @@ export function toBookingEntity(
     status: row.status,
     contactUnlocked: row.contactUnlocked,
     contactExpiresAt: row.contactExpiresAt ?? null,
-    unlockTokenCost: row.contactUnlocked ? BOOKING_UNLOCK_TOKEN_COST : 0,
+    unlockTokenCost: row.contactUnlocked ? row.leadFeeCoins : 0,
+    leadFeeCoins: row.leadFeeCoins,
+    budgetMax: row.budgetMax,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };

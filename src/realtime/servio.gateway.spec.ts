@@ -16,7 +16,20 @@ function makeServerMock() {
 }
 
 function makeClient(query: Record<string, unknown>, auth?: Record<string, unknown>) {
-  return { handshake: { query, ...(auth === undefined ? {} : { auth }) }, join: vi.fn() };
+  return {
+    handshake: { query, ...(auth === undefined ? {} : { auth }) },
+    request: { headers: {} },
+    join: vi.fn(),
+    disconnect: vi.fn(),
+  };
+}
+
+// The authenticator resolves the access token to a user (or null).
+function makeGateway(user: Record<string, unknown> | null) {
+  const wsAuth = { authenticateConnection: vi.fn().mockResolvedValue(user ? { user } : null) };
+  const prisma = { providerService: { findMany: vi.fn().mockResolvedValue([]) } };
+  const gateway = new ServioGateway(wsAuth as never, prisma as never);
+  return { gateway, wsAuth, prisma };
 }
 
 describe('ServioGateway', () => {
@@ -36,63 +49,84 @@ describe('ServioGateway', () => {
     expect(verdict('https://evil.example.com')).toBe(false);
   });
 
-  it('handleConnection: joins the user room from the handshake query', () => {
-    const gateway = new ServioGateway();
-    const client = makeClient({ userId: 'user-1' });
+  it('handleConnection: authenticates the token, and a client with no user is disconnected', async () => {
+    const { gateway, wsAuth, prisma } = makeGateway(null);
+    const client = makeClient({ userId: 'user-1' }, { userId: 'user-1' });
 
-    gateway.handleConnection(client as never);
+    await gateway.handleConnection(client as never);
 
-    expect(client.join).toHaveBeenCalledWith('user:user-1');
+    expect(wsAuth.authenticateConnection).toHaveBeenCalledWith(client, client.request, { required: true });
+    expect(client.disconnect).toHaveBeenCalledWith(true);
+    // A userId in the handshake is ignored: it was spoofable.
+    expect(client.join).not.toHaveBeenCalled();
+    expect(prisma.providerService.findMany).not.toHaveBeenCalled();
   });
 
-  it('handleConnection: joins the user room from handshake auth when query is absent', () => {
-    const gateway = new ServioGateway();
-    const client = makeClient({}, { userId: 'user-2' });
-
-    gateway.handleConnection(client as never);
-
-    expect(client.join).toHaveBeenCalledWith('user:user-2');
-  });
-
-  it('handleConnection: auth wins over query, and empty ids join nothing', () => {
-    const gateway = new ServioGateway();
-    const both = makeClient({ userId: 'query-id' }, { userId: 'auth-id' });
-
-    gateway.handleConnection(both as never);
-
-    expect(both.join).toHaveBeenCalledWith('user:auth-id');
-
-    const emptyAuth = makeClient({ userId: 'query-id' }, { userId: '  ' });
-    gateway.handleConnection(emptyAuth as never);
-    expect(emptyAuth.join).toHaveBeenCalledWith('user:query-id');
-
-    const emptyBoth = makeClient({}, { userId: '' });
-    gateway.handleConnection(emptyBoth as never);
-    expect(emptyBoth.join).not.toHaveBeenCalled();
-  });
-
-  it('handleConnection: joins nothing without a userId', () => {
-    const gateway = new ServioGateway();
+  it('handleConnection: an authentication error disconnects the client', async () => {
+    const { gateway, wsAuth } = makeGateway(null);
+    wsAuth.authenticateConnection.mockRejectedValue(new Error('bad token'));
     const client = makeClient({});
 
-    gateway.handleConnection(client as never);
+    await gateway.handleConnection(client as never);
 
+    expect(client.disconnect).toHaveBeenCalledWith(true);
     expect(client.join).not.toHaveBeenCalled();
   });
 
-  it('emitJobPosted: broadcasts to every connected client', () => {
-    const gateway = new ServioGateway();
+  it('handleConnection: a seeker joins only its own user room, whatever the handshake claims', async () => {
+    const { gateway, prisma } = makeGateway({ id: 'seeker-1', role: 'seeker', providerId: null });
+    const client = makeClient({ userId: 'someone-else' }, { userId: 'someone-else' });
+
+    await gateway.handleConnection(client as never);
+
+    expect(client.join.mock.calls).toEqual([['user:seeker-1']]);
+    expect(client.disconnect).not.toHaveBeenCalled();
+    expect(prisma.providerService.findMany).not.toHaveBeenCalled();
+  });
+
+  it('handleConnection: a provider also joins one room per category it offers', async () => {
+    const { gateway, prisma } = makeGateway({ id: 'user-p', role: 'provider', providerId: 'provider-1' });
+    prisma.providerService.findMany.mockResolvedValue([
+      { categoryId: 'cat-a' },
+      { categoryId: 'cat-b' },
+      { categoryId: 'cat-a' },
+    ]);
+    const client = makeClient({});
+
+    await gateway.handleConnection(client as never);
+
+    expect(prisma.providerService.findMany).toHaveBeenCalledWith({
+      where: { providerId: 'provider-1' },
+      select: { categoryId: true },
+    });
+    expect(client.join.mock.calls).toEqual([['user:user-p'], [['category:cat-a', 'category:cat-b']]]);
+  });
+
+  it('emitJobPosted: goes only to the category room, not to every client', () => {
+    const { gateway } = makeGateway(null);
     const server = makeServerMock();
     gateway.server = server as never;
     const job = { id: 'job-1' };
 
-    gateway.emitJobPosted(job);
+    gateway.emitJobPosted('cat-a', job);
 
-    expect(server.emit).toHaveBeenCalledWith('job.posted', job);
+    expect(server.calls).toEqual([{ room: 'category:cat-a', event: 'job.posted', payload: job }]);
+    expect(server.emit).not.toHaveBeenCalled();
+  });
+
+  it('emitContactShared: goes only to the provider user room', () => {
+    const { gateway } = makeGateway(null);
+    const server = makeServerMock();
+    gateway.server = server as never;
+    const payload = { jobId: 'job-1', bidId: 'bid-1' };
+
+    gateway.emitContactShared('provider-user-1', payload);
+
+    expect(server.calls).toEqual([{ room: 'user:provider-user-1', event: 'contact.shared', payload }]);
   });
 
   it('booking events: go to both parties rooms', () => {
-    const gateway = new ServioGateway();
+    const { gateway } = makeGateway(null);
     const server = makeServerMock();
     gateway.server = server as never;
     const booking = { id: 'booking-1' };
@@ -117,7 +151,7 @@ describe('ServioGateway', () => {
   });
 
   it('emitBidPlaced: goes only to the seeker room, carrying the job id to refresh by', () => {
-    const gateway = new ServioGateway();
+    const { gateway } = makeGateway(null);
     const server = makeServerMock();
     gateway.server = server as never;
     const bid = { id: 'bid-1', jobId: 'job-1', providerId: 'provider-1', status: 'PENDING' };
@@ -131,7 +165,7 @@ describe('ServioGateway', () => {
   });
 
   it('emitBidUpdated: goes only to the seeker room, as bid.updated, not bid.placed', () => {
-    const gateway = new ServioGateway();
+    const { gateway } = makeGateway(null);
     const server = makeServerMock();
     gateway.server = server as never;
     const bid = { id: 'bid-1', bidId: 'bid-1', jobId: 'job-1', providerId: 'provider-1', status: 'PENDING' };
@@ -145,7 +179,7 @@ describe('ServioGateway', () => {
   });
 
   it('emitJobAwarded: goes to both parties rooms as job.awarded', () => {
-    const gateway = new ServioGateway();
+    const { gateway } = makeGateway(null);
     const server = makeServerMock();
     gateway.server = server as never;
     const job = { id: 'job-1', status: 'AWARDED' };
@@ -160,7 +194,7 @@ describe('ServioGateway', () => {
   });
 
   it('emitJobDeleted: goes only to the seeker room, as job.deleted, not job.awarded', () => {
-    const gateway = new ServioGateway();
+    const { gateway } = makeGateway(null);
     const server = makeServerMock();
     gateway.server = server as never;
     const job = { id: 'job-1', status: 'PENDING' };
@@ -174,7 +208,7 @@ describe('ServioGateway', () => {
   });
 
   it('emitMessageCreated: goes only to the other party room', () => {
-    const gateway = new ServioGateway();
+    const { gateway } = makeGateway(null);
     const server = makeServerMock();
     gateway.server = server as never;
     const message = { id: 'message-1' };

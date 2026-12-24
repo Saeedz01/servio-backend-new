@@ -220,7 +220,7 @@ export class SuspensionService {
   ): Promise<User | null> {
     // Serialize concurrent reviews about the same seeker: the
     // lock is held until this transaction commits or rolls back.
-    await tx.$queryRaw`SELECT "id" FROM "users" WHERE "id" = ${userId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT "id" FROM "users" WHERE "id" = ${userId}::uuid FOR UPDATE`;
     const user = await tx.user.findUnique({ where: { id: userId } });
     if (!user) {
       return null;

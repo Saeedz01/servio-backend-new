@@ -17,11 +17,8 @@ import {
 // name saved beside them.
 export const updateBookingSchema = z
   .object({
-    status: z
-      .enum(['PENDING', 'ACCEPTED', 'DECLINED', 'CANCELLED', 'COMPLETED'])
-      .optional(),
-    address: z.string().optional(),
-    note: z.string().optional(),
+    address: z.string().trim().min(1).max(200).optional(),
+    note: z.string().trim().max(500).optional(),
     lat: latitudeSchema.optional(),
     lng: longitudeSchema.optional(),
     locationName: locationNameSchema,

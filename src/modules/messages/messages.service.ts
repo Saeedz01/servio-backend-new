@@ -1,5 +1,6 @@
 import { ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import { maskContacts } from '../../common/contact-screening.js';
 import { ServioGateway } from '../../realtime/servio.gateway.js';
 import { SuspensionService } from '../users/suspension.service.js';
 import type { ListConversationsQuery } from './dto/list-conversations.dto.js';
@@ -132,8 +133,12 @@ export class MessagesService {
         'Messages are locked until the provider accepts the booking.',
       );
     }
+    // While the contact unlock is live the parties may swap numbers
+    // freely; once it has expired (or before it ever existed) contact
+    // details in the text are masked.
+    const unlocked = await this.isContactActive(conversation);
     const row = await this.prisma.message.create({
-      data: { conversationId: id, senderId: dto.senderId, body: dto.body },
+      data: { conversationId: id, senderId: dto.senderId, body: unlocked ? dto.body : maskContacts(dto.body) },
       include: messageInclude,
     });
     const entity = toMessageEntity(row);
@@ -152,6 +157,25 @@ export class MessagesService {
       data: { isRead: true },
     });
     return { updated: result.count };
+  }
+
+  private async isContactActive(conversation: {
+    seekerId: string;
+    providerId: string;
+    booking: { contactUnlocked: boolean; contactExpiresAt: Date | null } | null;
+  }): Promise<boolean> {
+    const now = Date.now();
+    if (conversation.booking) {
+      return (
+        conversation.booking.contactUnlocked &&
+        (conversation.booking.contactExpiresAt === null || conversation.booking.contactExpiresAt.getTime() > now)
+      );
+    }
+    const reveal = await this.prisma.contactReveal.findUnique({
+      where: { seekerId_providerId: { seekerId: conversation.seekerId, providerId: conversation.providerId } },
+      select: { expiresAt: true },
+    });
+    return !!reveal && (reveal.expiresAt === null || reveal.expiresAt.getTime() > now);
   }
 
   // Loads a conversation and enforces the party check: the caller
