@@ -93,6 +93,18 @@ describe('SpeechService', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it('redoes an auto-detected Hindi (Devanagari) transcript as Urdu', async () => {
+    process.env.GROQ_API_KEY = 'gq-key';
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const lang = (init.body as FormData).get('language');
+      return Response.json({ text: lang === 'ur' ? 'نلکا ٹپک رہا ہے' : 'नलका टपक रहा है' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await new SpeechService().transcribe(audio, 'audio/webm');
+    expect(result.text).toBe('نلکا ٹپک رہا ہے');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('answers STT_FAILED when every engine fails', async () => {
     process.env.OPENAI_API_KEY = 'oa-key';
     vi.stubGlobal('fetch', vi.fn(async () => new Response('bad', { status: 500 })));

@@ -68,7 +68,12 @@ export class SpeechService {
     let lastError: unknown;
     for (const engine of this.engines) {
       try {
-        const result = await engine.transcribe({ audio, mimeType: type.split(';')[0], language });
+        let result = await engine.transcribe({ audio, mimeType: type.split(';')[0], language });
+        // Auto-detect hears Urdu as Hindi and writes Devanagari, which our
+        // users cannot read. Redo it as Urdu so the text is in Urdu script.
+        if (!language && DEVANAGARI.test(result.text)) {
+          result = await engine.transcribe({ audio, mimeType: type.split(';')[0], language: 'ur' });
+        }
         const screened = screenContacts(result.text);
         return { text: screened.clean, screened: screened.flagged, language: result.language, engine: engine.name };
       } catch (error) {
@@ -84,6 +89,8 @@ export class SpeechService {
     });
   }
 }
+
+const DEVANAGARI = /[\u0900-\u097F]/;
 
 function buildEngines(): SpeechEngine[] {
   const eleven = process.env.ELEVENLABS_API_KEY?.trim();
