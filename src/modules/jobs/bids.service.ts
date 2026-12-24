@@ -5,6 +5,11 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { MatchingService } from '../matching/matching.service.js';
+import { offerMatches } from '../matching/offer-match.js';
+import { PushService } from '../push/push.service.js';
+import { newOffer as newOfferAlert } from '../push/push-messages.js';
+import { isRealCoordinatePair } from '../../common/field-schemas.js';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { ServioGateway } from '../../realtime/servio.gateway.js';
@@ -54,6 +59,7 @@ export class BidsService {
     @Optional() settings?: SettingsService,
     @Optional() wallets?: WalletsService,
     @Optional() guard?: ContactGuardService,
+    @Optional() private readonly push?: PushService,
   ) {
     this.settings = settings ?? new SettingsService(prisma);
     this.wallets = wallets ?? new WalletsService(prisma, this.settings);
@@ -72,7 +78,7 @@ export class BidsService {
     const offered = await this.offeredCategories(dto.providerId);
     const { maxBidsPerJob } = await this.settings.getSettings();
 
-    const { bid, balance, seekerId } = await this.prisma.$transaction(async (tx) => {
+    const { bid, balance, seekerId, jobTitle } = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "jobs" WHERE "id" = ${dto.jobId}::uuid FOR UPDATE`;
       const job = await tx.job.findUnique({ where: { id: dto.jobId } });
       if (!job) throw new NotFoundException('Job not found.');
@@ -82,6 +88,12 @@ export class BidsService {
       if (job.seekerId === provider.user.id) throw new ForbiddenException('You cannot bid on your own job.');
       if (!offered.includes(job.categoryId)) {
         throw new ForbiddenException({ message: 'This job is not in a category you offer.', code: 'CATEGORY_NOT_OFFERED' });
+      }
+      const base = isRealCoordinatePair(provider.lat, provider.lng)
+        ? { lat: provider.lat, lng: provider.lng, radiusKm: provider.travelRadiusKm }
+        : null;
+      if (!MatchingService.reach(base, job).inReach) {
+        throw new ForbiddenException({ message: 'This job is farther than you travel for work.', code: 'OUT_OF_AREA' });
       }
       const existing = await tx.bid.findUnique({
         where: { providerId_jobId: { providerId: dto.providerId, jobId: dto.jobId } },
@@ -110,10 +122,14 @@ export class BidsService {
               note: 'Held for your offer: taken only if you are hired',
             })
           : (await tx.providerTokenWallet.findUnique({ where: { providerId: dto.providerId } }))?.balance ?? 0;
-      return { bid: created, balance: balanceAfter, seekerId: job.seekerId };
+      return { bid: created, balance: balanceAfter, seekerId: job.seekerId, jobTitle: job.title };
     });
     const entity = await this.toEntity(bid);
     this.gateway?.emitBidPlaced(seekerId, entity);
+    if (this.push) {
+      const live = await this.prisma.bid.count({ where: { jobId: dto.jobId, status: { in: ['PENDING', 'ACCEPTED'] } } });
+      this.push.notify(seekerId, newOfferAlert({ id: dto.jobId, title: jobTitle }, entity.provider.name, bid.price, live));
+    }
     return { ...entity, walletBalance: balance };
   }
 
@@ -139,7 +155,11 @@ export class BidsService {
     }
     const bids = await this.prisma.bid.findMany({
       where,
-      include: { ...bidInclude, job: { select: { seekerId: true, offersSeenAt: true } }, conversation: { select: { id: true } } },
+      include: {
+        ...bidInclude,
+        job: { select: { seekerId: true, offersSeenAt: true, latitude: true, longitude: true, categoryId: true } },
+        conversation: { select: { id: true } },
+      },
       orderBy: { createdAt: 'desc' },
       take: query.limit,
       skip: query.offset,
@@ -149,7 +169,9 @@ export class BidsService {
       bids.filter((b) => b.status === 'ACCEPTED').map((b) => ({ seekerId: b.job.seekerId, providerId: b.providerId })),
     );
     const isSeeker = actor.role === 'seeker';
+    const matches = isSeeker ? await offerMatches(this.prisma, bids) : new Map();
     return this.toEntities(bids, (bid) => ({
+      match: matches.get(bid.id),
       showProviderPhone: isSeeker,
       contactActive: active.has(`${bid.job.seekerId}:${bid.providerId}`),
       conversationId: bid.conversation?.id ?? null,

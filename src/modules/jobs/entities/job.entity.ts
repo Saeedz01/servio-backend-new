@@ -35,6 +35,8 @@ export interface JobEntity {
   bidsLeft?: number;
   /** For the customer: open offers that came in since they last looked. */
   newOfferCount?: number;
+  /** Provider views: km from the provider's saved location. */
+  distanceKm?: number | null;
   /** For a provider viewer: their own bid on this job, if any. */
   myBid?: { id: string; status: string; price: number; contactUnlocked: boolean } | null;
 }
@@ -53,6 +55,7 @@ export interface JobViewExtras {
    */
   exactPlace?: boolean;
   newOfferCount?: number;
+  distanceKm?: number | null;
   bidCount?: number;
   maxBids?: number;
   myBid?: JobEntity['myBid'];
@@ -96,6 +99,7 @@ export function toJobEntity(job: JobRow, extras: JobViewExtras = {}): JobEntity 
       : {}),
     ...(extras.myBid !== undefined ? { myBid: extras.myBid } : {}),
     ...(extras.newOfferCount !== undefined ? { newOfferCount: extras.newOfferCount } : {}),
+    ...(extras.distanceKm !== undefined ? { distanceKm: extras.distanceKm } : {}),
   };
 }
 

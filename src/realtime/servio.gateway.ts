@@ -73,7 +73,13 @@ export class ServioGateway implements OnGatewayConnection {
     }
   }
 
-  /** New job: only providers offering its category. */
+  /** One event to several users (their own rooms), e.g. a job to the providers it reaches. */
+  emitToUsers(userIds: string[], event: string, payload: unknown): void {
+    if (!this.server || userIds.length === 0) return;
+    this.server.to(userIds.map((id) => `user:${id}`)).emit(event, payload);
+  }
+
+  /** New job: only providers offering its category. Prefer emitToUsers with the providers it reaches. */
   emitJobPosted(categoryId: string, job: unknown): void {
     this.server?.to(`category:${categoryId}`).emit('job.posted', job);
   }

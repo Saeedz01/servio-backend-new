@@ -21,7 +21,9 @@ function makePrismaMock() {
     serviceSubcategory: { findMany: vi.fn().mockResolvedValue([]) },
     providerTokenWallet: { findUnique: vi.fn() },
     platformSettings: { findUnique: vi.fn().mockResolvedValue(null) },
+    review: { groupBy: vi.fn().mockResolvedValue([]) },
     bid: {
+      groupBy: vi.fn().mockResolvedValue([]),
       create: vi.fn().mockImplementation(async ({ data }: { data: Record<string, unknown> }) => bidRow(data)),
       count: vi.fn().mockResolvedValue(0),
       findMany: vi.fn().mockResolvedValue([]),
@@ -159,6 +161,17 @@ describe('BidsService', () => {
       expect(prisma.bid.create).not.toHaveBeenCalled();
       expect(wallets.charge).not.toHaveBeenCalled();
       expect(gateway.emitBidPlaced).not.toHaveBeenCalled();
+    });
+
+    it('a job farther than the provider travels is refused (403 OUT_OF_AREA) and nothing is charged', async () => {
+      const { prisma, wallets, service } = setup();
+      // Provider in Lahore with a 5 km radius; the job is ~25 km away.
+      prisma.provider.findUnique.mockResolvedValueOnce({ id: 'provider-1', lat: 31.3, lng: 74.35, travelRadiusKm: 5, user: { id: 'user-p', status: 'ACTIVE' } });
+      prisma.job.findUnique.mockResolvedValueOnce(jobRow({ latitude: 31.52, longitude: 74.35 }));
+
+      expect(await codeOf(service.create(dto))).toEqual({ status: 403, code: 'OUT_OF_AREA' });
+      expect(prisma.bid.create).not.toHaveBeenCalled();
+      expect(wallets.charge).not.toHaveBeenCalled();
     });
 
     it('a provider whose chat is paused cannot make offers (403 CHAT_PAUSED)', async () => {

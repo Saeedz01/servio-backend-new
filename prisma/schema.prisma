@@ -237,6 +237,7 @@ model User {
   // repeated tries at sharing contact details (contact-guard.service.ts).
   chatPausedUntil     DateTime?           @map("chat_paused_until")
   contactViolations   ContactViolation[]
+  pushSubscriptions   PushSubscription[]
   provider            Provider?
   jobs                Job[]
   bookings            Booking[]
@@ -270,6 +271,9 @@ model Provider {
   address          String               @default("")
   lat              Float                @default(0)
   lng              Float                @default(0)
+  // How far the provider travels for work (km): jobs, offers and
+  // alerts are limited to this distance from lat/lng.
+  travelRadiusKm   Int                  @default(15) @map("travel_radius_km")
   // Reverse-geocoded readable name for lat/lng ("" = unresolved).
   locationName     String               @default("") @map("location_name")
   visitCharges     Float                @default(0) @map("visit_charges")
@@ -481,6 +485,10 @@ model Job {
   // When the customer last looked at the offers; newer offers show
   // as "new" (a dot on the job card).
   offersSeenAt   DateTime?       @map("offers_seen_at")
+  // Phone alerts to nearby providers go out in waves (nearest 15
+  // first, then the next 15 if offers are slow); see job-alerts.
+  pushWave       Int             @default(0) @map("push_wave")
+  pushedAt       DateTime?       @map("pushed_at")
   bids           Bid[]
   conversations  Conversation[]
   contactReveals ContactReveal[]
@@ -913,4 +921,24 @@ model ContactViolation {
   @@index([userId, createdAt])
   @@index([createdAt])
   @@map("contact_violations")
+}
+
+// One browser or installed app that accepts web push for a user.
+// Removed when the push service says it is gone (404/410).
+model PushSubscription {
+  id            String    @id @default(uuid()) @db.Uuid
+  userId        String    @map("user_id") @db.Uuid
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  endpoint      String    @unique
+  p256dh        String
+  auth          String
+  userAgent     String?   @map("user_agent")
+  // The app language on that device (ur | ro | en): alerts are written in it.
+  lang          String    @default("ro")
+  failCount     Int       @default(0) @map("fail_count")
+  lastSuccessAt DateTime? @map("last_success_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  @@index([userId])
+  @@map("push_subscriptions")
 }

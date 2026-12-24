@@ -6,6 +6,8 @@ import { createObserveModule } from '@nestjs/observe';
 import { IdentityInterceptor } from './common/auth/identity.interceptor.js';
 import { AuthModule } from './modules/auth/auth.module.js';
 import { AiLayerModule } from './modules/ai/ai.module.js';
+import { PushModule } from './modules/push/push.module.js';
+import { MatchingModule } from './modules/matching/matching.module.js';
 import { ContactGuardModule } from './modules/contact-guard/contact-guard.module.js';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
@@ -85,6 +87,8 @@ function requiredSecret(name: string): string {
     ProviderServicesModule,
     AdminModule,
     ContactGuardModule,
+    PushModule,
+    MatchingModule,
     AiLayerModule,
   ],
   controllers: [AppController],

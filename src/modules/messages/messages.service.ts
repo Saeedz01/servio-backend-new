@@ -7,6 +7,8 @@ import {
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { PushService } from '../push/push.service.js';
+import { chatMessage } from '../push/push-messages.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { maskContacts } from '../../common/contact-screening.js';
 import { ServioGateway } from '../../realtime/servio.gateway.js';
@@ -72,6 +74,7 @@ export class MessagesService {
     @Optional() suspension?: SuspensionService,
     @Optional() guard?: ContactGuardService,
     @Optional() private readonly speech?: SpeechService,
+    @Optional() private readonly push?: PushService,
   ) {
     this.guard = guard ?? new ContactGuardService(prisma);
     // Optional so unit tests can construct the service with only
@@ -356,6 +359,12 @@ export class MessagesService {
     const entity = toMessageEntity(row);
     const otherUserId = entity.senderId === conversation.seekerId ? conversation.provider.userId : conversation.seekerId;
     this.gateway?.emitMessageCreated(otherUserId, entity);
+    // Same tag per chat: a burst of messages is one alert line that updates.
+    const forRole = otherUserId === conversation.seekerId ? 'seeker' : 'provider';
+    this.push?.notify(
+      otherUserId,
+      chatMessage(conversation.id, entity.sender?.name ?? 'Servio', entity.kind === 'VOICE' ? null : entity.body, forRole),
+    );
     return entity;
   }
 

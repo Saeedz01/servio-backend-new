@@ -14,7 +14,7 @@ import { MASKED_PHONE } from './entities/job.entity.js';
 function makePrismaMock() {
   const prisma = {
     user: { findUnique: vi.fn().mockResolvedValue(seekerUser()), update: vi.fn() },
-    provider: { findMany: vi.fn().mockResolvedValue([]) },
+    provider: { findMany: vi.fn().mockResolvedValue([]), findUnique: vi.fn().mockResolvedValue(null) },
     providerService: { findMany: vi.fn().mockResolvedValue([]) },
     service: { findMany: vi.fn().mockResolvedValue([]) },
     serviceCategory: { findUnique: vi.fn().mockResolvedValue({ id: 'cat-1', isActive: true, leadFeeCoins: 0 }) },
@@ -279,6 +279,27 @@ describe('JobsService', () => {
       expect(job.address).toBe('');
       expect(job.latitude).toBe(30.67);
       expect(job.longitude).toBe(73.65);
+    });
+
+    it('with a saved location, a provider sees only jobs within their travel radius, nearest and most urgent first', async () => {
+      const { prisma, service } = setup();
+      prisma.providerService.findMany.mockResolvedValue([{ categoryId: 'cat-1' }]);
+      // Base in Lahore, 10 km radius.
+      prisma.provider.findUnique.mockResolvedValue({ lat: 31.52, lng: 74.35, travelRadiusKm: 10 });
+      prisma.job.findMany.mockResolvedValue([
+        jobRow({ id: 'far', latitude: 31.75, longitude: 74.35, urgency: 'NOW' }), // ~25 km
+        jobRow({ id: 'near-flexible', latitude: 31.53, longitude: 74.35, urgency: 'FLEXIBLE' }), // ~1 km
+        jobRow({ id: 'mid-now', latitude: 31.56, longitude: 74.35, urgency: 'NOW' }), // ~4.5 km
+      ]);
+
+      const jobs = await service.findAll(listJobsSchema.parse({}), provider);
+
+      expect(jobs.map((j) => j.id)).toEqual(['mid-now', 'near-flexible']);
+      expect(jobs[1].distanceKm).toBe(1.1);
+      // The database is asked only for jobs inside the provider's box.
+      const box = prisma.job.findMany.mock.calls[0][0].where.AND[2];
+      expect(box.latitude.gte).toBeLessThan(31.52);
+      expect(box.latitude.lte).toBeGreaterThan(31.52);
     });
 
     it('a hired provider sees the phone and the exact place only while the contact reveal is active', async () => {

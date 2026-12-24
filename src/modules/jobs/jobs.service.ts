@@ -32,6 +32,12 @@ import { toJobEntity, type JobEntity } from './entities/job.entity.js';
 import { isBidContactUnlocked } from './entities/bid.entity.js';
 import { ContactGuardService } from '../contact-guard/contact-guard.service.js';
 import { activeContactPairs } from './contact-window.js';
+import { MatchingService } from '../matching/matching.service.js';
+import { JobAlertsService } from '../matching/job-alerts.service.js';
+import { PushService } from '../push/push.service.js';
+import { hired as hiredAlert } from '../push/push-messages.js';
+import { boundingBox, haversineKm } from '../matching/geo.js';
+import { providerScore } from '../matching/provider-score.js';
 
 // Job lifecycle and the coin rules around it:
 //  - Posting is free for seekers. The bid fee providers will pay is
@@ -54,6 +60,15 @@ const jobInclude = {
 
 const LIVE_BID_STATUSES = ['PENDING', 'ACCEPTED'] as const;
 const EXPIRY_SWEEP_MS = 5 * 60_000;
+/** Open jobs read for one provider feed before sorting by distance and urgency. */
+const FEED_WINDOW = 300;
+const URGENCY_WEIGHT: Record<string, number> = { NOW: 6, TODAY: 4, THIS_WEEK: 1.5, FLEXIBLE: 0 };
+
+/** Provider feed order: near and urgent first, newer before older. */
+function feedRank(r: { job: { urgency: string; createdAt: Date }; distanceKm: number | null }): number {
+  const hours = (Date.now() - r.job.createdAt.getTime()) / 3_600_000;
+  return -(r.distanceKm ?? 10) * 0.4 + (URGENCY_WEIGHT[r.job.urgency] ?? 0) - Math.min(hours, 72) * 0.08;
+}
 
 type Tx = Prisma.TransactionClient;
 
@@ -73,6 +88,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     @Optional() settings?: SettingsService,
     @Optional() wallets?: WalletsService,
     @Optional() guard?: ContactGuardService,
+    @Optional() private readonly alerts?: JobAlertsService,
+    @Optional() private readonly push?: PushService,
   ) {
     this.guard = guard ?? new ContactGuardService(prisma);
     this.settings = settings ?? new SettingsService(prisma);
@@ -161,8 +178,13 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       include: jobInclude,
     });
     const entity = toJobEntity(job, { bidCount: 0, maxBids: settings.maxBidsPerJob });
-    // Providers get the area only, never the address.
-    this.gateway?.emitJobPosted(job.categoryId, toJobEntity(job, { bidCount: 0, maxBids: settings.maxBidsPerJob, exactPlace: false }));
+    // Providers get the area only, never the address; only those the job reaches.
+    const forProviders = toJobEntity(job, { bidCount: 0, maxBids: settings.maxBidsPerJob, exactPlace: false });
+    if (this.alerts) {
+      void this.alerts.jobPosted(job.id, forProviders).catch((error) => this.logger.warn(`Job alerts failed: ${String(error)}`));
+    } else {
+      this.gateway?.emitJobPosted(job.categoryId, forProviders);
+    }
     return entity;
   }
 
@@ -227,21 +249,40 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         categoryId: query.categoryId ?? { in: offered },
       };
     }
-    const jobs = await this.prisma.job.findMany({
-      where: { AND: [where, textFilter] },
+    // Open jobs: only those within the provider's travel radius, best
+    // first (near, urgent, new); the page is cut after sorting.
+    const openFeed = !(query.status && query.status !== 'PENDING');
+    const base = openFeed ? await new MatchingService(this.prisma).providerBase(providerId) : null;
+    const box = base ? boundingBox(base.lat, base.lng, base.radiusKm + 1) : null;
+    const rows = await this.prisma.job.findMany({
+      where: {
+        AND: [
+          where,
+          textFilter,
+          box ? { latitude: { gte: box.minLat, lte: box.maxLat }, longitude: { gte: box.minLng, lte: box.maxLng } } : {},
+        ],
+      },
       include: jobInclude,
       orderBy: { createdAt: 'desc' },
-      ...page,
+      ...(openFeed ? { take: FEED_WINDOW, skip: 0 } : page),
     });
-    const counts = await this.liveBidCounts(jobs.map((j) => j.id));
-    const active = await activeContactPairs(this.prisma, jobs.map((j) => ({ seekerId: j.seekerId, providerId })));
-    return jobs.map((job) => {
+    const withReach = rows.map((job) => ({ job, ...MatchingService.reach(base, job) }));
+    const jobs = openFeed
+      ? withReach
+          .filter((r) => r.inReach || bidByJob.has(r.job.id))
+          .sort((a, b) => feedRank(b) - feedRank(a))
+          .slice(page.skip, page.skip + page.take)
+      : withReach;
+    const counts = await this.liveBidCounts(jobs.map((j) => j.job.id));
+    const active = await activeContactPairs(this.prisma, jobs.map((j) => ({ seekerId: j.job.seekerId, providerId })));
+    return jobs.map(({ job, distanceKm }) => {
       const bid = bidByJob.get(job.id);
       const hired = bid ? isBidContactUnlocked(bid) : false;
       const unlocked = hired && active.has(`${job.seekerId}:${providerId}`);
       return toJobEntity(job, {
         showSeekerPhone: unlocked,
         exactPlace: hired,
+        distanceKm,
         bidCount: counts.get(job.id) ?? 0,
         maxBids,
         myBid: bid ? { id: bid.id, status: bid.status, price: bid.price, contactUnlocked: unlocked } : null,
@@ -461,6 +502,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     });
     const entity = toJobEntity(awarded);
     this.gateway?.emitJobAwarded(awarded.seekerId, providerUserId, entity);
+    this.push?.notify(providerUserId, hiredAlert({ id: awarded.id, title: awarded.title }, awarded.seeker.name));
     return entity;
   }
 
@@ -493,9 +535,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
    * within the radius, with rating. Phones are never included.
    */
   async recommendProviders(query: RecommendProvidersQuery) {
+    // Only providers inside the search box are read (indexed lat/lng),
+    // then the exact distance and the shared score decide.
+    const box = boundingBox(query.lat, query.lng, query.radiusKm);
     const rows = await this.prisma.provider.findMany({
       where: {
         user: { status: 'ACTIVE' },
+        lat: { gte: box.minLat, lte: box.maxLat },
+        lng: { gte: box.minLng, lte: box.maxLng },
         OR: [
           { providerServices: { some: { categoryId: query.categoryId } } },
           { services: { some: { categoryId: query.categoryId, status: 'ACTIVE' } } },
@@ -508,6 +555,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         about: true,
         lat: true,
         lng: true,
+        createdAt: true,
         locationName: true,
         visitCharges: true,
         priceMin: true,
@@ -520,7 +568,6 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           take: 1,
         },
       },
-      take: 500,
     });
     const ratings = await this.prisma.review.groupBy({
       by: ['providerId'],
@@ -545,6 +592,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           rating: rating?._avg.ratingStar ? Math.round(rating._avg.ratingStar * 10) / 10 : null,
           reviewCount: rating?._count._all ?? 0,
           experienceYears: p.providerServices[0]?.experience ?? 0,
+          joinedAt: p.createdAt,
           visitCharges: p.visitCharges,
           priceMin: p.priceMin,
           priceMax: p.priceMax,
@@ -553,23 +601,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         };
       })
       .filter((p) => p.distanceKm !== null && p.distanceKm <= query.radiusKm)
-      .sort((a, b) => score(b) - score(a));
-    return ranked.slice(0, query.limit);
+      .sort((a, b) => providerScore(b) - providerScore(a));
+    return ranked.slice(0, query.limit).map(({ joinedAt: _joinedAt, ...rest }) => rest);
   }
-}
-
-// Nearer is better; good ratings with real review counts lift a provider.
-function score(p: { distanceKm: number | null; rating: number | null; reviewCount: number; experienceYears: number }) {
-  const distance = p.distanceKm ?? 50;
-  const rating = p.rating ?? 3.5;
-  const confidence = Math.min(p.reviewCount, 20) / 20;
-  return -distance * 0.6 + (rating - 3.5) * 2 * (0.5 + confidence) + Math.min(p.experienceYears, 15) * 0.1;
-}
-
-function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
-  const toRad = (d: number) => (d * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLng = toRad(lng2 - lng1);
-  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
-  return 6371 * 2 * Math.asin(Math.sqrt(a));
 }

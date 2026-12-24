@@ -1,3 +1,4 @@
+import type { OfferMatch } from '../../matching/offer-match.js';
 import type { Bid, BidStatus } from '@prisma/client';
 
 /** One category assignment on the bidding provider (profile row). */
@@ -53,6 +54,8 @@ export interface BidEntity {
   conversationId: string | null;
   /** For the customer: made after they last looked at the offers. */
   isNew?: boolean;
+  /** For the customer: how well the provider fits the job (higher = better), with its parts. */
+  match?: OfferMatch;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -90,6 +93,7 @@ export interface BidViewOptions {
   contactActive?: boolean;
   conversationId?: string | null;
   isNew?: boolean;
+  match?: OfferMatch;
 }
 
 // Converts a database row (with its provider listing + profile rows
@@ -146,6 +150,7 @@ export function toBidEntity(
       : {}),
     conversationId: options.conversationId ?? null,
     ...(options.isNew !== undefined ? { isNew: options.isNew } : {}),
+    ...(options.match ? { match: options.match } : {}),
     createdAt: bid.createdAt,
     updatedAt: bid.updatedAt,
   };
