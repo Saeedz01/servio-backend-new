@@ -42,7 +42,7 @@ const short = (text: string, max = 60) => (text.length > max ? `${text.slice(0, 
 
 /** A new job near a provider. */
 export function jobNearby(job: { id: string; title: string; urgent: boolean; area: string }, category: { en: string; ro: string; ur: string }, distanceKm: number | null): PushText {
-  const url = `/provider?tab=leads&job=${job.id}`;
+  const url = `/provider?tab=home&job=${job.id}`;
   const base = { url, tag: `job:${job.id}`, ttl: 60 * 60 * 6, urgency: job.urgent ? ('high' as const) : ('normal' as const) };
   const where = (sep: string) => [km(distanceKm), job.area].filter(Boolean).join(sep);
   return {
