@@ -297,7 +297,7 @@ describe('JobsService', () => {
       expect(jobs.map((j) => j.id)).toEqual(['mid-now', 'near-flexible']);
       expect(jobs[1].distanceKm).toBe(1.1);
       // The database is asked only for jobs inside the provider's box.
-      const box = prisma.job.findMany.mock.calls[0][0].where.AND[2];
+      const box = prisma.job.findMany.mock.calls[0][0].where.AND[2].OR[0];
       expect(box.latitude.gte).toBeLessThan(31.52);
       expect(box.latitude.lte).toBeGreaterThan(31.52);
     });

@@ -907,7 +907,7 @@ describe('UsersService', () => {
     expect(prisma.user.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         include: expect.objectContaining({
-          provider: { include: { tokenWallet: { select: { balance: true } } } },
+          provider: { include: expect.objectContaining({ tokenWallet: { select: { balance: true } } }) },
         }),
       }),
     );

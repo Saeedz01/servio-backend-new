@@ -252,21 +252,24 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // Open jobs: only those within the provider's travel radius, best
     // first (near, urgent, new); the page is cut after sorting.
     const openFeed = !(query.status && query.status !== 'PENDING');
-    const base = openFeed ? await new MatchingService(this.prisma).providerBase(providerId) : null;
-    const box = base ? boundingBox(base.lat, base.lng, base.radiusKm + 1) : null;
+    // Home and every work area the provider travels to.
+    const bases = openFeed ? await new MatchingService(this.prisma).providerBases(providerId) : [];
+    const boxes = bases.map((b) => boundingBox(b.lat, b.lng, b.radiusKm + 1));
     const rows = await this.prisma.job.findMany({
       where: {
         AND: [
           where,
           textFilter,
-          box ? { latitude: { gte: box.minLat, lte: box.maxLat }, longitude: { gte: box.minLng, lte: box.maxLng } } : {},
+          boxes.length
+            ? { OR: boxes.map((box) => ({ latitude: { gte: box.minLat, lte: box.maxLat }, longitude: { gte: box.minLng, lte: box.maxLng } })) }
+            : {},
         ],
       },
       include: jobInclude,
       orderBy: { createdAt: 'desc' },
       ...(openFeed ? { take: FEED_WINDOW, skip: 0 } : page),
     });
-    const withReach = rows.map((job) => ({ job, ...MatchingService.reach(base, job) }));
+    const withReach = rows.map((job) => ({ job, ...MatchingService.reach(bases, job) }));
     const jobs = openFeed
       ? withReach
           .filter((r) => r.inReach || bidByJob.has(r.job.id))
@@ -275,7 +278,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       : withReach;
     const counts = await this.liveBidCounts(jobs.map((j) => j.job.id));
     const active = await activeContactPairs(this.prisma, jobs.map((j) => ({ seekerId: j.job.seekerId, providerId })));
-    return jobs.map(({ job, distanceKm }) => {
+    return jobs.map(({ job, distanceKm, areaName }) => {
       const bid = bidByJob.get(job.id);
       const hired = bid ? isBidContactUnlocked(bid) : false;
       const unlocked = hired && active.has(`${job.seekerId}:${providerId}`);
@@ -283,6 +286,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         showSeekerPhone: unlocked,
         exactPlace: hired,
         distanceKm,
+        areaName: areaName ?? null,
         bidCount: counts.get(job.id) ?? 0,
         maxBids,
         myBid: bid ? { id: bid.id, status: bid.status, price: bid.price, contactUnlocked: unlocked } : null,

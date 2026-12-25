@@ -288,12 +288,31 @@ model Provider {
   reviews          Review[]
   reportsFiled     UserReport[]         @relation("ReportsFiled")
   providerServices ProviderService[]
+  workAreas        ProviderArea[]
   coinTransactions CoinTransaction[]
   topUpRequests    TopUpRequest[]
   createdAt        DateTime             @default(now()) @map("created_at")
   updatedAt        DateTime             @updatedAt @map("updated_at")
 
   @@map("providers")
+}
+
+// Other places a provider will travel to for work (another city or
+// town), besides their home pin: jobs, alerts and offers reach them
+// within radiusKm of each one.
+model ProviderArea {
+  id         String   @id @default(uuid()) @db.Uuid
+  providerId String   @map("provider_id") @db.Uuid
+  provider   Provider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  name       String
+  lat        Float
+  lng        Float
+  radiusKm   Int      @map("radius_km")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([providerId])
+  @@index([lat, lng])
+  @@map("provider_areas")
 }
 
 // Provider coin balance. Changed ONLY through WalletsService, which

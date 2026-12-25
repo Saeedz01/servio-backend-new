@@ -5,6 +5,7 @@ import type { AuthUser } from '../../common/auth/auth-user.js';
 import { ForbiddenException, NotFoundException, ParseUUIDPipe } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { ProviderServicesService } from './provider-services.service.js';
+import { replaceWorkAreasSchema, type ReplaceWorkAreasDto } from './dto/work-areas.dto.js';
 import {
   listSubcategoriesSchema,
   type ListSubcategoriesQuery,
@@ -73,6 +74,18 @@ export class ProviderServicesController {
   ) {
     this.assertSelf(providerId, user);
     return this.providerServicesService.replaceServiceProfile(providerId, dto);
+  }
+
+  /** Other cities or towns the provider travels to (replaces the list). */
+  @Put('providers/:providerId/work-areas')
+  @RequireRole('provider', 'admin')
+  replaceWorkAreas(
+    @Param('providerId', ParseUUIDPipe) providerId: string,
+    @Body({ schema: replaceWorkAreasSchema }) dto: ReplaceWorkAreasDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    this.assertSelf(providerId, user);
+    return this.providerServicesService.replaceWorkAreas(providerId, dto);
   }
 
   @Patch('provider-services/:id')

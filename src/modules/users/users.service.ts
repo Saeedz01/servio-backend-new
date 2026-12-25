@@ -41,7 +41,12 @@ const DUMMY_BCRYPT_HASH = '$2a$10$CwTycUXWue0Thq9StjUM0uJ8.qzKX1E2nI0B1jL1J2q6aZ
 
 const userInclude = {
   role: true,
-  provider: { include: { tokenWallet: { select: { balance: true } } } },
+  provider: {
+    include: {
+      tokenWallet: { select: { balance: true } },
+      workAreas: { select: { id: true, name: true, lat: true, lng: true, radiusKm: true }, orderBy: { createdAt: 'asc' } },
+    },
+  },
 } as const;
 
 @Injectable()

@@ -16,6 +16,7 @@ describe('MatchingService.providersInReach', () => {
       provider: {
         findMany: vi.fn().mockResolvedValue([provider('far', 20, 10), provider('wide', 20, 30), provider('near', 2), provider('here', 0)]),
       },
+      providerArea: { findMany: vi.fn().mockResolvedValue([]) },
     };
     const rows = await new MatchingService(prisma as never).providersInReach(job);
     expect(rows.map((r) => r.providerId)).toEqual(['here', 'near', 'wide']);
@@ -28,9 +29,32 @@ describe('MatchingService.providersInReach', () => {
     expect(prisma.provider.findMany).not.toHaveBeenCalled();
   });
 
+  it('reaches a provider from another city they chose to work in', async () => {
+    // Home 120 km away (Okara); a Lahore work area of 15 km covers the job.
+    const prisma = {
+      provider: { findMany: vi.fn().mockResolvedValue([]) },
+      providerArea: {
+        findMany: vi.fn().mockResolvedValue([
+          { providerId: 'okara', lat: 31.52 + 4 / 111, lng: 74.35, radiusKm: 15, provider: { userId: 'u-okara' } },
+          { providerId: 'small', lat: 31.52 + 9 / 111, lng: 74.35, radiusKm: 5, provider: { userId: 'u-small' } },
+        ]),
+      },
+    };
+    const rows = await new MatchingService(prisma as never).providersInReach(job);
+    expect(rows).toEqual([{ providerId: 'okara', userId: 'u-okara', distanceKm: 4 }]);
+  });
+
   it('reach(): no saved location means every job is in reach', () => {
-    expect(MatchingService.reach(null, job)).toEqual({ inReach: true, distanceKm: null });
-    expect(MatchingService.reach({ lat: 31.52, lng: 74.35, radiusKm: 5 }, { latitude: 31.7, longitude: 74.35 }).inReach).toBe(false);
+    expect(MatchingService.reach([], job)).toEqual({ inReach: true, distanceKm: null, areaName: null });
+    expect(MatchingService.reach([{ lat: 31.52, lng: 74.35, radiusKm: 5, name: null }], { latitude: 31.7, longitude: 74.35 }).inReach).toBe(false);
+  });
+
+  it('reach(): a work area that covers the job wins, with its name', () => {
+    const home = { lat: 30.81, lng: 73.45, radiusKm: 20, name: null };
+    const lahore = { lat: 31.52, lng: 74.35, radiusKm: 15, name: 'Lahore' };
+    const r = MatchingService.reach([home, lahore], { latitude: 31.55, longitude: 74.35 });
+    expect(r).toMatchObject({ inReach: true, areaName: 'Lahore' });
+    expect(r.distanceKm).toBeLessThan(5);
   });
 });
 
@@ -126,6 +150,17 @@ describe('offerMatches', async () => {
     provider: { lat: 31.52 + kmNorth / 111, lng: 74.35, createdAt: joined, providerServices: [{ categoryId: 'cat-1', experience: 5 }] },
   });
 
+  it('ranks a provider by a work area they chose near the job, but shows the distance from home', async () => {
+    const prisma = {
+      review: { groupBy: vi.fn().mockResolvedValue([]) },
+      bid: { groupBy: vi.fn().mockResolvedValue([]) },
+      providerArea: { findMany: vi.fn().mockResolvedValue([{ providerId: 'travels', lat: 31.52, lng: 74.35, radiusKm: 10 }]) },
+    };
+    const m = await offerMatches(prisma as never, [offer('b1', 'travels', 40), offer('b2', 'home', 40)]);
+    expect(Math.round(m.get('b1')!.distanceKm!)).toBe(40);
+    expect(m.get('b1')!.score).toBeGreaterThan(m.get('b2')!.score);
+  });
+
   it('scores each offer with distance and rating, so the near, well-reviewed provider leads', async () => {
     const prisma = {
       review: {
@@ -135,6 +170,7 @@ describe('offerMatches', async () => {
         ]),
       },
       bid: { groupBy: vi.fn().mockResolvedValue([]) },
+      providerArea: { findMany: vi.fn().mockResolvedValue([]) },
     };
     const m = await offerMatches(prisma as never, [offer('b1', 'far', 12), offer('b2', 'near', 2)]);
     expect(m.get('b2')).toMatchObject({ distanceKm: 2, rating: 4.8, reviewCount: 12 });

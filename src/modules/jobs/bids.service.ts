@@ -6,11 +6,10 @@ import {
   Optional,
 } from '@nestjs/common';
 import { chargeableLeadFee } from '../wallets/pricing.js';
-import { MatchingService } from '../matching/matching.service.js';
+import { MatchingService, basesOf } from '../matching/matching.service.js';
 import { offerMatches } from '../matching/offer-match.js';
 import { PushService } from '../push/push.service.js';
 import { newOffer as newOfferAlert } from '../push/push-messages.js';
-import { isRealCoordinatePair } from '../../common/field-schemas.js';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { ServioGateway } from '../../realtime/servio.gateway.js';
@@ -90,10 +89,9 @@ export class BidsService {
       if (!offered.includes(job.categoryId)) {
         throw new ForbiddenException({ message: 'This job is not in a category you offer.', code: 'CATEGORY_NOT_OFFERED' });
       }
-      const base = isRealCoordinatePair(provider.lat, provider.lng)
-        ? { lat: provider.lat, lng: provider.lng, radiusKm: provider.travelRadiusKm }
-        : null;
-      if (!MatchingService.reach(base, job).inReach) {
+      // Home or any work area (another city) the provider travels to.
+      const areas = await tx.providerArea.findMany({ where: { providerId: provider.id } });
+      if (!MatchingService.reach(basesOf(provider, areas), job).inReach) {
         throw new ForbiddenException({ message: 'This job is farther than you travel for work.', code: 'OUT_OF_AREA' });
       }
       const existing = await tx.bid.findUnique({
