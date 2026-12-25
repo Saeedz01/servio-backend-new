@@ -1,3 +1,4 @@
+import { maskContacts } from '../../../common/contact-screening.js';
 import type { Service, ServiceStatus, UserStatus } from '@prisma/client';
 
 // The value the provider phone takes on every service read
@@ -96,7 +97,7 @@ export function toServiceEntity(
     id: service.id,
     providerId: service.providerId,
     title: service.title,
-    description: service.description,
+    description: maskContacts(service.description),
     imageUrl: service.imageUrl,
     address: service.address,
     lat: service.lat,

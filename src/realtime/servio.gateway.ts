@@ -1,5 +1,9 @@
+import { Logger } from '@nestjs/common';
 import { OnGatewayConnection, WebSocketGateway, WebSocketServer } from '@nestjs/websockets';
+import { WsAuthenticator } from '@nestjs/authentication';
 import type { Server, Socket } from 'socket.io';
+import { PrismaService } from '../prisma/prisma.service.js';
+import type { AuthUser } from '../common/auth/auth-user.js';
 import { corsOriginCallback } from '../cors-origins.js';
 
 // Gateway options, exported so specs can pin them. Transports:
@@ -26,53 +30,80 @@ export const SERVIO_GATEWAY_OPTIONS = {
 };
 
 // Push-only gateway: REST stays the source of truth, sockets only
-// notify clients after a database write has succeeded. Identity is
-// the same id-based identity as REST — the client connects with
-// `query: { userId }` and joins its own `user:<userId>` room.
+// notify clients after a database write has succeeded.
+//
+// Identity comes from the access token only:
+// `io(url, { auth: { token: accessToken } })`. A connection without a
+// valid token is closed. The client joins `user:<its id>`, and a
+// provider also joins `category:<id>` for each category it offers, so
+// new jobs reach only providers who can bid on them. A userId sent by
+// the client is ignored (it was spoofable).
 @WebSocketGateway(SERVIO_GATEWAY_OPTIONS)
 export class ServioGateway implements OnGatewayConnection {
+  private readonly logger = new Logger('ServioGateway');
+
   @WebSocketServer()
   server!: Server;
 
-  handleConnection(client: Socket): void {
-    const userId = extractUserId(client);
-    if (userId) {
-      void client.join(`user:${userId}`);
+  constructor(
+    private readonly wsAuth: WsAuthenticator,
+    private readonly prisma: PrismaService,
+  ) {}
+
+  async handleConnection(client: Socket): Promise<void> {
+    try {
+      const result = await this.wsAuth.authenticateConnection(client, client.request, { required: true });
+      const user = result?.user as AuthUser | undefined;
+      if (!user) {
+        client.disconnect(true);
+        return;
+      }
+      await client.join(`user:${user.id}`);
+      if (user.role === 'provider' && user.providerId) {
+        const rows = await this.prisma.providerService.findMany({
+          where: { providerId: user.providerId },
+          select: { categoryId: true },
+        });
+        const categories = [...new Set(rows.map((r) => r.categoryId))];
+        if (categories.length) await client.join(categories.map((id) => `category:${id}`));
+      }
+    } catch (error) {
+      this.logger.warn(`Socket handshake failed: ${String(error)}`);
+      client.disconnect(true);
     }
   }
 
-  // New jobs go to every connected client; the client filters by
-  // category (the relevance query is the REST filter's job).
-  emitJobPosted(job: unknown): void {
-    this.server?.emit('job.posted', job);
+  /** One event to several users (their own rooms), e.g. a job to the providers it reaches. */
+  emitToUsers(userIds: string[], event: string, payload: unknown): void {
+    if (!this.server || userIds.length === 0) return;
+    this.server.to(userIds.map((id) => `user:${id}`)).emit(event, payload);
+  }
+
+  /** New job: only providers offering its category. Prefer emitToUsers with the providers it reaches. */
+  emitJobPosted(categoryId: string, job: unknown): void {
+    this.server?.to(`category:${categoryId}`).emit('job.posted', job);
   }
 
   emitBidPlaced(seekerUserId: string, bid: unknown): void {
     this.server?.to(`user:${seekerUserId}`).emit('bid.placed', bid);
   }
 
-  // An edited bid goes to the same seeker room as a new bid, under
-  // its own event name so the client can tell an update from a
-  // placement. The payload is the updated bid, as for bid.placed.
   emitBidUpdated(seekerUserId: string, bid: unknown): void {
     this.server?.to(`user:${seekerUserId}`).emit('bid.updated', bid);
   }
 
-  // An awarded job goes to both parties' rooms, under its own
-  // event name so list views can refresh on it, in the same shape
-  // as booking.accepted: both rooms, the awarded job as payload.
-  // It fires only after the award transaction has succeeded.
   emitJobAwarded(seekerUserId: string, providerUserId: string, job: unknown): void {
     this.server?.to(`user:${seekerUserId}`).emit('job.awarded', job);
     this.server?.to(`user:${providerUserId}`).emit('job.awarded', job);
   }
 
-  // A deleted job goes only to the seeker who posted it, under its
-  // own event name so list views can drop it without a refresh.
-  // The payload is the pre-delete snapshot, as returned by
-  // DELETE /jobs/:id. It fires only after the delete has succeeded.
   emitJobDeleted(seekerUserId: string, job: unknown): void {
     this.server?.to(`user:${seekerUserId}`).emit('job.deleted', job);
+  }
+
+  /** The seeker shared their number with this provider. */
+  emitContactShared(providerUserId: string, payload: { jobId: string; bidId: string }): void {
+    this.server?.to(`user:${providerUserId}`).emit('contact.shared', payload);
   }
 
   emitBookingRequested(seekerUserId: string, providerUserId: string, booking: unknown): void {
@@ -93,26 +124,4 @@ export class ServioGateway implements OnGatewayConnection {
   emitMessageCreated(otherUserId: string, message: unknown): void {
     this.server?.to(`user:${otherUserId}`).emit('message.created', message);
   }
-}
-
-// The user id a client connected with. Socket.io clients send it
-// either as handshake `auth` (the current socket.io-client pattern:
-// `io(url, { auth: { userId } })`) or as a handshake `query` string
-// (`io(url, { query: { userId } })`). Only `query` was read before,
-// so a client connecting with `auth` joined no room and every
-// targeted emit — bid.placed, booking.*, message.created — was
-// silently dropped for it, while the REST write still succeeded.
-// `auth` wins when both are present; an empty value joins nothing.
-function extractUserId(client: Socket): string | null {
-  const fromAuth = firstString((client.handshake.auth as Record<string, unknown> | undefined)?.userId);
-  if (fromAuth) return fromAuth;
-  const fromQuery = firstString(client.handshake.query.userId);
-  return fromQuery;
-}
-
-function firstString(raw: unknown): string | null {
-  const value = Array.isArray(raw) ? raw[0] : raw;
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
 }

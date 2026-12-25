@@ -1,5 +1,6 @@
-import type { BookingStatus, Conversation, Message } from '@prisma/client';
+import type { BidStatus, BookingStatus, Conversation, JobStatus, Message } from '@prisma/client';
 import { toMessageEntity, type MessageEntity } from './message.entity.js';
+import { chatStage, type ChatAllowance, type ChatStage } from '../chat-rules.js';
 
 // What the API returns for a conversation: the database row, plus
 // the linked booking's status, the other party's name and phone
@@ -16,6 +17,14 @@ export interface ConversationEntity {
   // a booking conversation always carries its booking id.
   bookingId: string | null;
   jobId: string | null;
+  /** The offer this chat is about (job chats). */
+  bidId: string | null;
+  /** The job's title, for the chat list. */
+  jobTitle?: string;
+  /** pre_hire: capped, no contact details; hired: numbers shown; closed: read only. */
+  stage: ChatStage;
+  /** Before hire: what the viewer may still send. */
+  allowance?: ChatAllowance;
   seekerId: string;
   providerId: string;
   createdAt: Date;
@@ -39,6 +48,7 @@ type ConversationRow = Conversation & {
     contactExpiresAt?: Date | null;
   } | null;
   seeker?: { id: string; name: string; phone?: string };
+  bid?: { status: BidStatus; job: { status: JobStatus; title: string } } | null;
   provider?: {
     id: string;
     userId: string;
@@ -56,12 +66,17 @@ type ConversationRow = Conversation & {
 export function toConversationEntity(
   row: ConversationRow,
   viewerUserId?: string,
-  options?: { contactActive?: boolean },
+  options?: { contactActive?: boolean; allowance?: ChatAllowance },
 ): ConversationEntity {
+  const stage = chatStage({ bookingId: row.bookingId, bid: row.bid ?? null });
   const entity: ConversationEntity = {
     id: row.id,
     bookingId: row.bookingId,
     jobId: row.jobId,
+    bidId: row.bidId ?? null,
+    ...(row.bid?.job.title ? { jobTitle: row.bid.job.title } : {}),
+    stage,
+    ...(stage === 'pre_hire' && options?.allowance ? { allowance: options.allowance } : {}),
     seekerId: row.seekerId,
     providerId: row.providerId,
     createdAt: row.createdAt,
@@ -79,7 +94,7 @@ export function toConversationEntity(
     ? row.booking.contactUnlocked &&
       (row.booking.contactExpiresAt == null ||
         row.booking.contactExpiresAt.getTime() > Date.now())
-    : options?.contactActive === true;
+    : options?.contactActive === true && stage === 'hired';
   if (viewerUserId && row.seeker && row.provider?.user) {
     if (viewerUserId === row.seekerId) {
       entity.otherParty = {

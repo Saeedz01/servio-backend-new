@@ -1,6 +1,4 @@
-import type { ProviderTokenWallet } from '@prisma/client';
-
-export const MONTHLY_PROVIDER_COINS = 40;
+import type { CoinTransaction, CoinTxType, ProviderTokenWallet, TopUpRequest } from '@prisma/client';
 
 export interface ProviderTokenWalletEntity {
   id: string;
@@ -20,28 +18,79 @@ export function toProviderTokenWalletEntity(row: ProviderTokenWallet): ProviderT
   };
 }
 
-/** One derived coin movement. There is no ledger table: history is
- *  derived from the records each charge already writes (wallet
- *  creation, booking contactUnlocked, contact_reveals rows), so
- *  every going-forward spend appears here without a migration. */
-export interface WalletHistoryEntry {
+/** One row of the append-only coin ledger. */
+export interface CoinTransactionEntity {
   id: string;
-  kind: 'starter' | 'booking_unlock' | 'contact_reveal' | 'job_award';
-  amount: number;
-  at: Date;
-  serviceTitle?: string;
+  type: CoinTxType;
+  /** + credit, - charge */
+  delta: number;
+  balanceAfter: number;
+  jobId: string | null;
+  bidId: string | null;
+  bookingId: string | null;
+  topUpId: string | null;
   jobTitle?: string;
-  seekerName?: string;
+  note: string;
+  createdAt: Date;
+}
+
+export function toCoinTransactionEntity(
+  row: CoinTransaction & { jobTitle?: string | null },
+): CoinTransactionEntity {
+  return {
+    id: row.id,
+    type: row.type,
+    delta: row.delta,
+    balanceAfter: row.balanceAfter,
+    jobId: row.jobId,
+    bidId: row.bidId,
+    bookingId: row.bookingId,
+    topUpId: row.topUpId,
+    ...(row.jobTitle ? { jobTitle: row.jobTitle } : {}),
+    note: row.note,
+    createdAt: row.createdAt,
+  };
 }
 
 export interface WalletHistoryEntity {
   providerId: string;
   balance: number;
-  entries: WalletHistoryEntry[];
-  /** balance minus the sum of derived entries. Non-zero means some
-   *  past movement left no record (monthly refill reset, a reveal
-   *  row refreshed after expiry overwriting its first charge, or a
-   *  bare spend call); the UI shows it as one honest line instead
-   *  of history silently disagreeing with the balance. */
-  unrecordedDifference: number;
+  /** Coins held for offers the customer has not decided on yet (not in balance). */
+  heldCoins: number;
+  entries: CoinTransactionEntity[];
+}
+
+export interface TopUpRequestEntity {
+  id: string;
+  providerId: string;
+  providerName?: string;
+  providerPhone?: string;
+  packId: string;
+  coins: number;
+  amountPkr: number;
+  method: TopUpRequest['method'];
+  reference: string;
+  status: TopUpRequest['status'];
+  adminNote: string;
+  reviewedAt: Date | null;
+  createdAt: Date;
+}
+
+export function toTopUpRequestEntity(
+  row: TopUpRequest & { provider?: { user: { name: string; phone: string } } },
+): TopUpRequestEntity {
+  return {
+    id: row.id,
+    providerId: row.providerId,
+    ...(row.provider ? { providerName: row.provider.user.name, providerPhone: row.provider.user.phone } : {}),
+    packId: row.packId,
+    coins: row.coins,
+    amountPkr: row.amountPkr,
+    method: row.method,
+    reference: row.reference,
+    status: row.status,
+    adminNote: row.adminNote,
+    reviewedAt: row.reviewedAt,
+    createdAt: row.createdAt,
+  };
 }

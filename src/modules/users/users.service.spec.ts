@@ -11,6 +11,7 @@ import { updateUserSchema } from './dto/update-user.dto.js';
 import { createUserSchema } from './dto/create-user.dto.js';
 import { ProviderServicesService } from '../provider-services/provider-services.service.js';
 import type { PrismaService } from '../../prisma/prisma.service.js';
+import type { WalletsService } from '../wallets/wallets.service.js';
 
 // A fake PrismaService: every database method is a vi.fn() the test
 // controls. No real database is touched.
@@ -18,6 +19,7 @@ function makePrismaMock() {
   return {
     user: {
       findUnique: vi.fn(),
+      findUniqueOrThrow: vi.fn(),
       findMany: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
@@ -35,6 +37,10 @@ function makePrismaMock() {
     platformSettings: { findUnique: vi.fn().mockResolvedValue(null), upsert: vi.fn() },
     $transaction: vi.fn(),
   };
+}
+
+function makeWalletsMock() {
+  return { createForProvider: vi.fn().mockResolvedValue({ balance: 100 }) };
 }
 
 const roleRow = { id: 'role-provider', role: 'provider', status: 'ACTIVE' };
@@ -82,14 +88,23 @@ describe('UsersService', () => {
     ).rejects.toBeInstanceOf(ConflictException);
   });
 
-  it('register: creates the user and a provider row, without the password in the result', async () => {
+  it('register: creates the user and a provider row, then the wallet via WalletsService, without the password in the result', async () => {
     const prisma = makePrismaMock();
     prisma.user.findUnique.mockResolvedValue(null);
     prisma.role.findUnique.mockResolvedValue(roleRow);
     prisma.user.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
       userRow({ name: data.name, phone: data.phone, password: data.password }),
     );
-    const service = new UsersService(prisma as unknown as PrismaService);
+    prisma.user.findUniqueOrThrow.mockResolvedValue(
+      userRow({ provider: { ...userRow().provider, tokenWallet: { balance: 100 } } }),
+    );
+    const wallets = makeWalletsMock();
+    const service = new UsersService(
+      prisma as unknown as PrismaService,
+      undefined,
+      undefined,
+      wallets as unknown as WalletsService,
+    );
 
     const created = await service.register({
       name: 'Rafiq Ahmed',
@@ -104,6 +119,51 @@ describe('UsersService', () => {
     expect(prisma.$transaction).not.toHaveBeenCalled();
     const createArg = prisma.user.create.mock.calls[0][0] as { data: Record<string, unknown> };
     expect(createArg.data.provider).toBeDefined();
+    // The wallet is no longer created inline: WalletsService owns it
+    // (and credits the welcome bonus through the ledger).
+    expect(JSON.stringify(createArg.data)).not.toContain('tokenWallet');
+    expect(wallets.createForProvider).toHaveBeenCalledWith('provider-1');
+  });
+
+  it('register: a seeker gets no wallet', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(null);
+    prisma.role.findUnique.mockResolvedValue({ id: 'role-seeker', role: 'seeker', status: 'ACTIVE' });
+    prisma.user.create.mockResolvedValue(
+      userRow({ roleId: 'role-seeker', role: { id: 'role-seeker', role: 'seeker', status: 'ACTIVE' }, provider: null }),
+    );
+    const wallets = makeWalletsMock();
+    const service = new UsersService(prisma as unknown as PrismaService, undefined, undefined, wallets as unknown as WalletsService);
+
+    const created = await service.register({ name: 'Ayesha', phone: '0300-1111111', password: 'secret1', role: 'seeker' });
+
+    expect(created.role).toBe('seeker');
+    expect(wallets.createForProvider).not.toHaveBeenCalled();
+  });
+
+  it('register: phone numbers in the name and about are masked', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(null);
+    prisma.role.findUnique.mockResolvedValue(roleRow);
+    prisma.user.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => userRow({ name: data.name }));
+    prisma.user.findUniqueOrThrow.mockResolvedValue(userRow());
+    const service = new UsersService(prisma as unknown as PrismaService, undefined, undefined, makeWalletsMock() as unknown as WalletsService);
+
+    await service.register({
+      name: 'Rafiq 03001234567',
+      phone: '0300-2222222',
+      password: 'secret1',
+      role: 'provider',
+      providerListing: { about: 'Call 0300 123 4567 anytime', lat: 30.66, lng: 73.65 },
+    } as never);
+
+    const data = prisma.user.create.mock.calls[0][0].data as {
+      name: string;
+      provider: { create: { about: string } };
+    };
+    expect(data.name).not.toContain('03001234567');
+    expect(data.name).toContain('Rafiq');
+    expect(data.provider.create.about).not.toMatch(/0300 123 4567/);
   });
 
   it('register: creates user, provider row, wallet and profile rows in one transaction when serviceProfile is present', async () => {
@@ -120,10 +180,12 @@ describe('UsersService', () => {
       validateAssignments: vi.fn().mockResolvedValue(undefined),
       createProfileRows: vi.fn().mockResolvedValue([]),
     };
+    const wallets = makeWalletsMock();
     const service = new UsersService(
       prisma as unknown as PrismaService,
       undefined,
       providerServices as unknown as ProviderServicesService,
+      wallets as unknown as WalletsService,
     );
     const assignments = [
       {
@@ -163,6 +225,8 @@ describe('UsersService', () => {
     expect(profileArg[1]).toBe('provider-1');
     expect(profileArg[2]).toEqual(assignments);
     expect(profileArg[3]).toEqual({ alreadyValidated: true });
+    // The wallet is created inside the same transaction.
+    expect(wallets.createForProvider).toHaveBeenCalledWith('provider-1', prisma);
   });
 
   it('register: a failing profile write rejects the whole registration (nothing persists)', async () => {
@@ -843,7 +907,7 @@ describe('UsersService', () => {
     expect(prisma.user.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         include: expect.objectContaining({
-          provider: { include: { tokenWallet: { select: { balance: true } } } },
+          provider: { include: expect.objectContaining({ tokenWallet: { select: { balance: true } } }) },
         }),
       }),
     );

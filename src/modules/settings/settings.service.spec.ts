@@ -3,6 +3,7 @@ import { SettingsService } from './settings.service.js';
 import { updateSettingsSchema } from './dto/update-settings.dto.js';
 import { getSettingsSchema } from './dto/get-settings.dto.js';
 import type { PrismaService } from '../../prisma/prisma.service.js';
+import { DEFAULT_COIN_PACKS, DEFAULT_LEAD_FEE_TIERS } from '../wallets/pricing.js';
 
 // A fake PrismaService: every database method is a vi.fn() the test
 // controls. No real database is touched.
@@ -45,9 +46,7 @@ describe('SettingsService', () => {
     expect(stored.contactVisibilityDays).toBe(30);
     expect(stored.maxPrimarySubcategories).toBe(10);
     expect(stored.maxSecondarySubcategories).toBe(5);
-    // The 10/5 above are subcategory limits, NOT reveal costs:
-    // the unlock price is fixed at 1 and read-only.
-    expect(stored.contactUnlockTokenCost).toBe(1);
+    expect(stored).not.toHaveProperty('contactUnlockTokenCost');
     expect(stored.updatedBy).toBe(ADMIN_ID);
     expect(prisma.platformSettings.findUnique).toHaveBeenCalledWith({
       where: { key: 'platform' },
@@ -60,7 +59,12 @@ describe('SettingsService', () => {
       contactVisibilityDays: 30,
       maxPrimarySubcategories: 10,
       maxSecondarySubcategories: 5,
-      contactUnlockTokenCost: 1,
+      welcomeCoins: 100,
+      maxBidsPerJob: 5,
+      jobExpiryDays: 7,
+      leadFeeTiers: DEFAULT_LEAD_FEE_TIERS,
+      coinPacks: DEFAULT_COIN_PACKS,
+      minLeadFeeCoins: 10,
       updatedAt: null,
       updatedBy: null,
     });
@@ -355,22 +359,79 @@ describe('SettingsService', () => {
     expect(getSettingsSchema.safeParse({}).success).toBe(false);
   });
 
-  it('contactUnlockTokenCost: always 1, and PATCH cannot change it', async () => {
+  it('contactUnlockTokenCost: no longer exists, and PATCH cannot set it', async () => {
     const prisma = makePrismaMock();
     prisma.user.findUnique.mockResolvedValue(adminRow());
-    prisma.platformSettings.findUnique.mockResolvedValue(
-      settingsRow({ maxPrimarySubcategories: 10, maxSecondarySubcategories: 5 }),
-    );
+    prisma.platformSettings.findUnique.mockResolvedValue(settingsRow());
     const service = new SettingsService(prisma as unknown as PrismaService);
 
     const settings = await service.getForAdmin({ adminId: ADMIN_ID });
-    expect(settings.contactUnlockTokenCost).toBe(1);
-    expect(settings.suspensionDurationDays).toBe(7);
-    expect(settings.contactVisibilityDays).toBe(30);
+    expect(settings).not.toHaveProperty('contactUnlockTokenCost');
 
-    // A body carrying only the read-only cost is not a valid update.
+    // A body carrying only the removed key is not a valid update.
     expect(
       updateSettingsSchema.safeParse({ adminId: ADMIN_ID, contactUnlockTokenCost: 10 }).success,
     ).toBe(false);
+  });
+
+  it('getSettings: stored economy values win, invalid stored JSON falls back to the defaults', async () => {
+    const prisma = makePrismaMock();
+    const tiers = [{ upToPkr: null, coins: 20 }];
+    prisma.platformSettings.findUnique.mockResolvedValue(
+      settingsRow({ welcomeCoins: 50, maxBidsPerJob: 3, jobExpiryDays: 14, leadFeeTiers: tiers, coinPacks: 'garbage' }),
+    );
+    const service = new SettingsService(prisma as unknown as PrismaService);
+
+    const settings = await service.getSettings();
+
+    expect(settings.welcomeCoins).toBe(50);
+    expect(settings.maxBidsPerJob).toBe(3);
+    expect(settings.jobExpiryDays).toBe(14);
+    expect(settings.leadFeeTiers).toEqual(tiers);
+    expect(settings.coinPacks).toEqual(DEFAULT_COIN_PACKS);
+    expect(settings.minLeadFeeCoins).toBe(10);
+  });
+
+  it('updateSettings: accepts the coin-economy keys and stores them', async () => {
+    const prisma = makePrismaMock();
+    prisma.user.findUnique.mockResolvedValue(adminRow());
+    prisma.platformSettings.upsert.mockImplementation(
+      async ({ update }: { update: Record<string, unknown> }) => settingsRow({ ...update }),
+    );
+    const service = new SettingsService(prisma as unknown as PrismaService);
+    const packs = [{ id: 'one', coins: 10, bonusCoins: 0, pricePkr: 50 }];
+
+    const updated = await service.updateSettings({ adminId: ADMIN_ID, welcomeCoins: 0, maxBidsPerJob: 8, coinPacks: packs });
+
+    expect(updated.welcomeCoins).toBe(0);
+    expect(updated.maxBidsPerJob).toBe(8);
+    expect(updated.coinPacks).toEqual(packs);
+    const call = prisma.platformSettings.upsert.mock.calls[0][0];
+    expect(call.update).toEqual({ welcomeCoins: 0, maxBidsPerJob: 8, coinPacks: packs, updatedBy: ADMIN_ID });
+    expect(call.create).toMatchObject({ welcomeCoins: 0, maxBidsPerJob: 8, coinPacks: packs });
+
+    expect(updateSettingsSchema.safeParse({ adminId: ADMIN_ID, jobExpiryDays: 7 }).success).toBe(true);
+    expect(updateSettingsSchema.safeParse({ adminId: ADMIN_ID, maxBidsPerJob: 0 }).success).toBe(false);
+    expect(updateSettingsSchema.safeParse({ adminId: ADMIN_ID, welcomeCoins: -1 }).success).toBe(false);
+  });
+
+  it('getEconomy: returns only the public coin subset', async () => {
+    const prisma = makePrismaMock();
+    prisma.platformSettings.findUnique.mockResolvedValue(null);
+    const service = new SettingsService(prisma as unknown as PrismaService);
+
+    const economy = await service.getEconomy();
+
+    expect(economy).toEqual({
+      welcomeCoins: 100,
+      maxBidsPerJob: 5,
+      jobExpiryDays: 7,
+      leadFeeTiers: DEFAULT_LEAD_FEE_TIERS,
+      coinPacks: DEFAULT_COIN_PACKS,
+      minLeadFeeCoins: 10,
+      coinPricePkrFrom: expect.any(Number),
+    });
+    expect(economy).not.toHaveProperty('suspensionDurationDays');
+    expect(economy).not.toHaveProperty('updatedBy');
   });
 });

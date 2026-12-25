@@ -54,6 +54,8 @@ function unlockedBookingRow() {
     status: 'ACCEPTED',
     contactUnlocked: true,
     contactExpiresAt: null,
+    leadFeeCoins: 25,
+    budgetMax: null,
     createdAt: new Date(),
     updatedAt: new Date(),
     seeker: { id: 'seeker-1', name: 'Ayesha', phone: SEEKER_PHONE },
@@ -113,12 +115,15 @@ describe('contact masking', () => {
       platformSettings: { findUnique: vi.fn().mockResolvedValue(null) },
     };
     const service = new BookingsService(prisma as unknown as PrismaService);
-    // No identity, and a non-party identity: masked, even though
+    const page = { limit: 100, offset: 0 };
+    // A list needs a caller identity (or the admin flag).
+    await expect(service.findAll({ ...page })).rejects.toThrow('Missing caller identity');
+    // Admin listing and a non-party identity: masked, even though
     // the booking is unlocked and unexpired.
     for (const rows of [
-      await service.findAll({}),
-      await service.findAll({ seekerId: 'someone-else' }),
-      await service.findAll({ providerId: 'someone-else' }),
+      await service.findAll({ asAdmin: true, ...page }),
+      await service.findAll({ seekerId: 'someone-else', ...page }),
+      await service.findAll({ providerId: 'someone-else', ...page }),
     ]) {
       expect(rows[0].seeker?.phone).toBe('masked');
       expect(rows[0].service?.providerPhone).toBe('masked');
@@ -136,7 +141,7 @@ describe('contact masking', () => {
     });
     expect(asSeeker.seeker?.phone).toBe(SEEKER_PHONE);
     expect(asSeeker.service?.providerPhone).toBe(PROVIDER_PHONE);
-    const asProvider = await service.findAll({ providerId: 'provider-1' });
+    const asProvider = await service.findAll({ providerId: 'provider-1', ...page });
     expect(asProvider[0].seeker?.phone).toBe(SEEKER_PHONE);
     expect(asProvider[0].service?.providerPhone).toBe(PROVIDER_PHONE);
   });

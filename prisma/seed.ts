@@ -8,7 +8,7 @@
 //
 // Run with: pnpm db:seed
 // Demo passwords (demo only, never use in production): Admin123!,
-// Provider123!, Seeker123!
+// Provider123! (all providers), Seeker123!
 
 import { PrismaClient } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
@@ -85,11 +85,60 @@ const CATEGORIES = [
   },
 ];
 
+// Phones are stored normalised (+923XXXXXXXXX); users type 0300-1111111.
 const USERS = [
-  { name: 'Admin', phone: '0300-9999999', password: 'Admin123!', role: 'admin' },
-  { name: 'Rafiq Ahmed', phone: '0300-2222222', password: 'Provider123!', role: 'provider' },
-  { name: 'Ayesha', phone: '0300-1111111', password: 'Seeker123!', role: 'seeker' },
+  { name: 'Admin', phone: '+923009999999', password: 'Admin123!', role: 'admin' },
+  { name: 'Rafiq Ahmed', phone: '+923002222222', password: 'Provider123!', role: 'provider' },
+  { name: 'Ayesha', phone: '+923001111111', password: 'Seeker123!', role: 'seeker' },
 ];
+
+// Extra demo providers in Lahore so recommendations and bidding can be
+// tried with more than one karigar. Same demo password as Rafiq.
+const EXTRA_PROVIDERS = [
+  {
+    name: 'Bilal Hussain', phone: '+923003333333', slug: 'plumber', experience: 6,
+    about: 'Nalka, pipe leakage aur bathroom fitting.', locationName: 'Gulberg III, Lahore',
+    lat: 31.5167, lng: 74.3431, priceMin: 800, priceMax: 2500, visitCharges: 0,
+  },
+  {
+    name: 'Usman Ali', phone: '+923004444444', slug: 'electrician', experience: 10,
+    about: 'Wiring, DB board, UPS aur fan ka kaam.', locationName: 'Model Town, Lahore',
+    lat: 31.4834, lng: 74.3256, priceMin: 1000, priceMax: 4000, visitCharges: 300,
+  },
+  {
+    name: 'Kamran Shah', phone: '+923005555555', slug: 'ac-technician', experience: 7,
+    about: 'AC service, gas refill, installation.', locationName: 'Johar Town, Lahore',
+    lat: 31.4697, lng: 74.2728, priceMin: 2000, priceMax: 8000, visitCharges: 500,
+  },
+];
+
+// Bigger jobs cost more to bid on when no budget is stated.
+const CATEGORY_LEAD_FEES: Record<string, number> = {
+  'ac-technician': 25,
+  'cctv-installation': 25,
+  'computer-laptop-repair': 15,
+};
+
+const WELCOME_COINS = 100;
+
+// Opens a provider's wallet with the welcome bonus, recorded in the
+// ledger, once. Re-running the seed leaves an existing wallet alone.
+async function ensureWallet(providerId: string): Promise<void> {
+  const existing = await prisma.providerTokenWallet.findUnique({ where: { providerId } });
+  if (existing) return;
+  await prisma.$transaction([
+    prisma.providerTokenWallet.create({ data: { providerId, balance: WELCOME_COINS } }),
+    prisma.coinTransaction.create({
+      data: {
+        providerId,
+        type: 'WELCOME_BONUS',
+        delta: WELCOME_COINS,
+        balanceAfter: WELCOME_COINS,
+        note: 'Welcome bonus',
+      },
+    }),
+  ]);
+}
 
 async function main(): Promise<void> {
   // Roles
@@ -106,10 +155,11 @@ async function main(): Promise<void> {
   // Service categories
   const categories: Record<string, string> = {};
   for (const category of CATEGORIES) {
+    const leadFeeCoins = CATEGORY_LEAD_FEES[category.slug] ?? null;
     const row = await prisma.serviceCategory.upsert({
       where: { slug: category.slug },
-      update: { ...category, isActive: true },
-      create: { ...category, isActive: true },
+      update: { ...category, isActive: true, leadFeeCoins },
+      create: { ...category, isActive: true, leadFeeCoins },
     });
     categories[category.slug] = row.id;
   }
@@ -175,6 +225,7 @@ async function main(): Promise<void> {
         phone: seedUser.phone,
         password,
         roleId: roles[seedUser.role],
+        phoneVerifiedAt: new Date(),
       },
     });
     if (seedUser.role === 'provider') {
@@ -184,11 +235,7 @@ async function main(): Promise<void> {
         create: { userId: user.id, profilePic: '' },
       });
       providerId = provider.id;
-      await prisma.providerTokenWallet.upsert({
-        where: { providerId: provider.id },
-        update: {},
-        create: { providerId: provider.id, balance: 40 },
-      });
+      await ensureWallet(provider.id);
     }
   }
 
@@ -307,6 +354,81 @@ async function main(): Promise<void> {
     },
   });
 
+  // Extra Lahore providers: user + provider listing + one primary
+  // category with all its subcategories + one active service.
+  const providerPassword = await bcrypt.hash('Provider123!', 10);
+  for (const extra of EXTRA_PROVIDERS) {
+    const user = await prisma.user.upsert({
+      where: { phone: extra.phone },
+      update: {},
+      create: {
+        name: extra.name,
+        phone: extra.phone,
+        password: providerPassword,
+        roleId: roles.provider,
+        phoneVerifiedAt: new Date(),
+      },
+    });
+    const listing = {
+      about: extra.about,
+      address: extra.locationName,
+      lat: extra.lat,
+      lng: extra.lng,
+      locationName: extra.locationName,
+      visitCharges: extra.visitCharges,
+      priceMin: extra.priceMin,
+      priceMax: extra.priceMax,
+      availability,
+    };
+    const provider = await prisma.provider.upsert({
+      where: { userId: user.id },
+      update: listing,
+      create: { userId: user.id, profilePic: '', ...listing },
+    });
+    await ensureWallet(provider.id);
+    const subs = await prisma.serviceSubcategory.findMany({
+      where: { mainCategoryId: categories[extra.slug] },
+    });
+    const profileRow = await prisma.providerService.upsert({
+      where: { providerId_categoryId: { providerId: provider.id, categoryId: categories[extra.slug] } },
+      update: {},
+      create: {
+        providerId: provider.id,
+        categoryId: categories[extra.slug],
+        subcategoryIds: subs.map((s) => s.id),
+        isPrimary: true,
+        experience: extra.experience,
+      },
+    });
+    const hasService = await prisma.service.findFirst({ where: { providerId: provider.id } });
+    if (!hasService) {
+      const category = await prisma.serviceCategory.findUniqueOrThrow({
+        where: { id: categories[extra.slug] },
+      });
+      await prisma.service.create({
+        data: {
+          providerId: provider.id,
+          categoryId: category.id,
+          providerServiceId: profileRow.id,
+          title: category.name,
+          description: extra.about,
+          address: extra.locationName,
+          lat: extra.lat,
+          lng: extra.lng,
+          locationName: extra.locationName,
+          radiusKm: 15,
+          priceAmount: extra.priceMin,
+          availability,
+          status: 'ACTIVE',
+          experience: extra.experience,
+          visitCharges: extra.visitCharges,
+          specialty: [],
+          imageUrl: '',
+        },
+      });
+    }
+  }
+
   // Platform settings: one row, keyed "platform". update is
   // empty on purpose — an admin-changed value must survive a
   // re-seed, so re-running the seed never overwrites it. Only a
@@ -323,11 +445,12 @@ async function main(): Promise<void> {
       contactVisibilityDays: 30,
       maxPrimarySubcategories: 10,
       maxSecondarySubcategories: 5,
+      welcomeCoins: WELCOME_COINS,
     },
   });
 
   console.log(
-    `Seed done: 3 roles, 10 categories, ${subcategoryCount} subcategories, 3 users, provider_services profile + 1 primary service, provider wallet, platform settings.`,
+    `Seed done: 3 roles, 10 categories, ${subcategoryCount} subcategories, ${USERS.length + EXTRA_PROVIDERS.length} users, provider profiles + services, wallets with welcome bonus, platform settings.`,
   );
 }
 

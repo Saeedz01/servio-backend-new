@@ -51,6 +51,13 @@ const PRISMA_ERROR_RESPONSES: Record<
     message: 'A required database migration has not been applied. Please try again later.',
     error: 'Service Unavailable',
   },
+  // Malformed id (e.g. a non-UUID in a uuid column): the client's
+  // input, so a 400 instead of a 500.
+  P2023: {
+    status: HttpStatus.BAD_REQUEST,
+    message: 'One of the ids in the request is not valid.',
+    error: 'Bad Request',
+  },
   P2025: {
     status: HttpStatus.NOT_FOUND,
     message: 'The requested record was not found.',

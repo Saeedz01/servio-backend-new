@@ -1,3 +1,5 @@
+import type { ReplaceWorkAreasDto } from './dto/work-areas.dto.js';
+import { maskContacts } from '../../common/contact-screening.js';
 import {
   BadRequestException,
   ConflictException,
@@ -523,7 +525,7 @@ export class ProviderServicesService {
       lat: provider.lat ?? 0,
       lng: provider.lng ?? 0,
       locationName: provider.locationName ?? '',
-      radiusKm: 10,
+      radiusKm: provider.travelRadiusKm ?? 15,
       // Bookable row keeps a single amount — use the range floor.
       priceAmount: provider.priceMin ?? 0,
       availability,
@@ -570,6 +572,19 @@ export class ProviderServicesService {
   private client(tx?: Prisma.TransactionClient): Prisma.TransactionClient {
     return tx ?? (this.prisma as unknown as Prisma.TransactionClient);
   }
+
+  /** Replace the provider's other work areas (cities they travel to). */
+  async replaceWorkAreas(providerId: string, dto: ReplaceWorkAreasDto) {
+    const exists = await this.prisma.provider.findUnique({ where: { id: providerId }, select: { id: true } });
+    if (!exists) throw new NotFoundException('Provider not found.');
+    const areas = dto.areas.map((a) => ({ name: maskContacts(a.name).trim(), lat: a.lat, lng: a.lng, radiusKm: a.radiusKm }));
+    await this.prisma.$transaction([
+      this.prisma.providerArea.deleteMany({ where: { providerId } }),
+      this.prisma.providerArea.createMany({ data: areas.map((a) => ({ ...a, providerId })) }),
+    ]);
+    const rows = await this.prisma.providerArea.findMany({ where: { providerId }, orderBy: { createdAt: 'asc' } });
+    return { areas: rows.map((a) => ({ id: a.id, name: a.name, lat: a.lat, lng: a.lng, radiusKm: a.radiusKm })) };
+  }
 }
 
 // True when the error is a Prisma unique-constraint violation
@@ -585,4 +600,5 @@ function isUniqueConstraintError(error: unknown): boolean {
     'code' in error &&
     (error as { code?: unknown }).code === 'P2002'
   );
+
 }

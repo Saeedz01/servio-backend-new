@@ -17,7 +17,7 @@ import {
 } from '../../common/field-schemas.js';
 import type { CreateUserDto } from './dto/create-user.dto.js';
 import type { UpdateUserDto } from './dto/update-user.dto.js';
-import type { LoginDto } from './dto/login.dto.js';
+export interface LoginDto { phone: string; password: string }
 import type { LiftSuspensionDto } from './dto/lift-suspension.dto.js';
 import { toUserEntity, type UserEntity } from './entities/user.entity.js';
 import {
@@ -27,26 +27,41 @@ import {
 } from './entities/suspension-history.entity.js';
 import { SuspensionService } from './suspension.service.js';
 import { ProviderServicesService } from '../provider-services/provider-services.service.js';
+import { WalletsService } from '../wallets/wallets.service.js';
+import { maskContacts } from '../../common/contact-screening.js';
+import { SettingsService } from '../settings/settings.service.js';
 
 // Always load the role and the provider row together with a user, so
 // the response can show the role name and the profile picture. The
 // provider's wallet balance rides along so every user response
 // (list included) carries the real coinBalance for the admin table.
+// bcrypt hash of a random string: compared against when the phone is
+// unknown so a failed login takes the same time either way.
+const DUMMY_BCRYPT_HASH = '$2a$10$CwTycUXWue0Thq9StjUM0uJ8.qzKX1E2nI0B1jL1J2q6aZ0Yb3l7e';
+
 const userInclude = {
   role: true,
-  provider: { include: { tokenWallet: { select: { balance: true } } } },
+  provider: {
+    include: {
+      tokenWallet: { select: { balance: true } },
+      workAreas: { select: { id: true, name: true, lat: true, lng: true, radiusKm: true }, orderBy: { createdAt: 'asc' } },
+    },
+  },
 } as const;
 
 @Injectable()
 export class UsersService {
   private readonly suspension: SuspensionService;
   private readonly providerServices: ProviderServicesService;
+  private readonly wallets: WalletsService;
 
   constructor(
     private readonly prisma: PrismaService,
     @Optional() suspension?: SuspensionService,
     @Optional() providerServices?: ProviderServicesService,
+    @Optional() wallets?: WalletsService,
   ) {
+    this.wallets = wallets ?? new WalletsService(prisma, new SettingsService(prisma));
     // Optional so unit tests can construct the service with only
     // the Prisma mock; in the app the module always provides the
     // shared SuspensionService and ProviderServicesService. The
@@ -99,7 +114,7 @@ export class UsersService {
     if (!serviceProfile) {
       const user = await this.prisma.user.create({
         data: {
-          name: dto.name,
+          name: maskContacts(dto.name),
           phone: dto.phone,
           password,
           roleId: role.id,
@@ -110,27 +125,30 @@ export class UsersService {
                     profilePic: dto.profilePic,
                     ...(listing
                       ? {
-                          about: listing.about?.trim() ?? '',
+                          about: maskContacts(listing.about?.trim() ?? ''),
                           photos: listing.photos ?? [],
                           address: listing.address?.trim() ?? '',
                           lat: listing.lat ?? 0,
                           lng: listing.lng ?? 0,
                           locationName: listing.locationName?.trim() ?? '',
                           visitCharges: listing.visitCharges ?? 0,
+                          ...(listing.travelRadiusKm ? { travelRadiusKm: listing.travelRadiusKm } : {}),
                           priceMin: listing.priceMin ?? 0,
                           priceMax: listing.priceMax ?? 0,
                           availability: (listing.availability ?? {}) as object,
                         }
                       : {}),
-                    // Every new provider starts the month with 40 coins.
-                    tokenWallet: { create: { balance: 40 } },
                   },
                 }
               : undefined,
         },
         include: userInclude,
       });
-      return toUserEntity(user);
+      if (!user.provider) return toUserEntity(user);
+      // New providers get the welcome bonus, recorded in the ledger.
+      await this.wallets.createForProvider(user.provider.id);
+      const withWallet = await this.prisma.user.findUniqueOrThrow({ where: { id: user.id }, include: userInclude });
+      return toUserEntity(withWallet);
     }
     if (!listing) {
       throw new BadRequestException(
@@ -149,24 +167,23 @@ export class UsersService {
       async (tx) => {
         const user = await tx.user.create({
           data: {
-            name: dto.name,
+            name: maskContacts(dto.name),
             phone: dto.phone,
             password,
             roleId: role.id,
             provider: {
               create: {
-                about: listing.about?.trim() ?? '',
+                about: maskContacts(listing.about?.trim() ?? ''),
                 photos: [],
                 address: listing.address?.trim() ?? '',
                 lat: listing.lat ?? 0,
                 lng: listing.lng ?? 0,
                 locationName: listing.locationName?.trim() ?? '',
                 visitCharges: listing.visitCharges ?? 0,
+                ...(listing.travelRadiusKm ? { travelRadiusKm: listing.travelRadiusKm } : {}),
                 priceMin: listing.priceMin ?? 0,
                 priceMax: listing.priceMax ?? 0,
                 availability: (listing.availability ?? {}) as object,
-                // Every new provider starts the month with 40 coins.
-                tokenWallet: { create: { balance: 40 } },
               },
             },
           },
@@ -181,6 +198,7 @@ export class UsersService {
           serviceProfile.assignments,
           { alreadyValidated: true },
         );
+        await this.wallets.createForProvider(user.provider.id, tx);
         const full = await tx.user.findUnique({ where: { id: user.id }, include: userInclude });
         if (!full) {
           throw new NotFoundException(`User "${user.id}" was not found.`);
@@ -218,11 +236,23 @@ export class UsersService {
       where: { phone: dto.phone },
       include: userInclude,
     });
-    if (!user) {
+    // Compare against a dummy hash for unknown phones too, so the
+    // response time does not reveal which numbers are registered.
+    const passwordOk = await bcrypt.compare(dto.password, user?.password ?? DUMMY_BCRYPT_HASH);
+    if (!user || !passwordOk) {
       throw new UnauthorizedException('Invalid phone number or password.');
     }
-    const passwordOk = await bcrypt.compare(dto.password, user.password);
-    if (!passwordOk) {
+    return this.signInEntity(user.id);
+  }
+
+  /**
+   * The checks every sign-in runs (password or OTP): clears an
+   * expired strike suspension, refuses an active one with the
+   * structured ACCOUNT_SUSPENDED body, and returns the user entity.
+   */
+  async signInEntity(userId: string): Promise<UserEntity> {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, include: userInclude });
+    if (!user) {
       throw new UnauthorizedException('Invalid phone number or password.');
     }
     const current = await this.suspension.applyExpiryReset(user);
@@ -241,9 +271,14 @@ export class UsersService {
     return toUserEntity({ ...user, suspendedUntil: current.suspendedUntil }, approvedStrikes);
   }
 
-  // GET /users: phones are ALWAYS masked here — both numbers stay
-  // hidden until a token is spent on a booking/job unlock, and
-  // this list is not an unlock surface.
+  /** Sets a new password (after an OTP reset). */
+  async setPassword(userId: string, password: string): Promise<void> {
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { password: await bcrypt.hash(password, 10) },
+    });
+  }
+
   async findAll(): Promise<UserEntity[]> {
     const users = await this.prisma.user.findMany({
       include: userInclude,
@@ -321,7 +356,7 @@ export class UsersService {
         throw new ConflictException('A user with this phone number already exists.');
       }
     }
-    const data: Prisma.UserUpdateInput = { ...rest };
+    const data: Prisma.UserUpdateInput = { ...rest, ...(rest.name !== undefined ? { name: maskContacts(rest.name) } : {}) };
     if (password) {
       data.password = await bcrypt.hash(password, 10);
     }
@@ -336,7 +371,7 @@ export class UsersService {
             data: {
               ...(profilePic !== undefined ? { profilePic } : {}),
               ...(providerListing?.about !== undefined
-                ? { about: providerListing.about.trim() }
+                ? { about: maskContacts(providerListing.about.trim()) }
                 : {}),
               ...(providerListing?.photos !== undefined ? { photos: providerListing.photos } : {}),
               ...(providerListing?.address !== undefined
@@ -349,6 +384,9 @@ export class UsersService {
                 : {}),
               ...(providerListing?.visitCharges !== undefined
                 ? { visitCharges: providerListing.visitCharges }
+                : {}),
+              ...(providerListing?.travelRadiusKm !== undefined
+                ? { travelRadiusKm: providerListing.travelRadiusKm }
                 : {}),
               ...(providerListing?.priceMin !== undefined
                 ? { priceMin: providerListing.priceMin }

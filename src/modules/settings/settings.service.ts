@@ -4,7 +4,9 @@ import { PrismaService } from '../../prisma/prisma.service.js';
 import type { GetSettingsQuery } from './dto/get-settings.dto.js';
 import type { UpdateSettingsDto } from './dto/update-settings.dto.js';
 import {
+  toCoinEconomyEntity,
   toPlatformSettingsEntity,
+  type CoinEconomyEntity,
   type PlatformSettingsEntity,
 } from './entities/platform-settings.entity.js';
 
@@ -18,16 +20,7 @@ export const DEFAULT_CONTACT_VISIBILITY_DAYS = 30;
 export const DEFAULT_MAX_PRIMARY_SUBCATEGORIES = 10;
 export const DEFAULT_MAX_SECONDARY_SUBCATEGORIES = 5;
 
-export interface PlatformSettingsValues {
-  suspensionDurationDays: number;
-  contactVisibilityDays: number;
-  maxPrimarySubcategories: number;
-  maxSecondarySubcategories: number;
-  // Fixed at 1, read-only (see common/contact-unlock-cost.ts).
-  contactUnlockTokenCost: number;
-  updatedAt: Date | null;
-  updatedBy: string | null;
-}
+export type PlatformSettingsValues = PlatformSettingsEntity;
 
 const DEFAULTS = {
   suspensionDurationDays: DEFAULT_SUSPENSION_DURATION_DAYS,
@@ -68,33 +61,18 @@ export class SettingsService {
   // are validated here as well as in the Zod schema, so direct
   // service callers (and tests) get the same rejection.
   async updateSettings(dto: UpdateSettingsDto): Promise<PlatformSettingsEntity> {
-    if (
-      dto.suspensionDurationDays === undefined &&
-      dto.contactVisibilityDays === undefined &&
-      dto.maxPrimarySubcategories === undefined &&
-      dto.maxSecondarySubcategories === undefined
-    ) {
-      throw new BadRequestException(
-        'At least one of suspensionDurationDays, contactVisibilityDays, maxPrimarySubcategories and maxSecondarySubcategories is required.',
-      );
-    }
     this.assertValidDuration(dto.suspensionDurationDays, 'suspensionDurationDays');
     this.assertValidDuration(dto.contactVisibilityDays, 'contactVisibilityDays');
     this.assertValidLimit(dto.maxPrimarySubcategories, 'maxPrimarySubcategories');
     this.assertValidLimit(dto.maxSecondarySubcategories, 'maxSecondarySubcategories');
     await this.requireAdmin(dto.adminId);
-    const data: Record<string, number | string> = { updatedBy: dto.adminId };
-    if (dto.suspensionDurationDays !== undefined) {
-      data.suspensionDurationDays = dto.suspensionDurationDays;
+    const { adminId, ...values } = dto;
+    const data: Prisma.PlatformSettingsUncheckedUpdateInput = { updatedBy: adminId };
+    for (const [key, value] of Object.entries(values)) {
+      if (value !== undefined) (data as Record<string, unknown>)[key] = value;
     }
-    if (dto.contactVisibilityDays !== undefined) {
-      data.contactVisibilityDays = dto.contactVisibilityDays;
-    }
-    if (dto.maxPrimarySubcategories !== undefined) {
-      data.maxPrimarySubcategories = dto.maxPrimarySubcategories;
-    }
-    if (dto.maxSecondarySubcategories !== undefined) {
-      data.maxSecondarySubcategories = dto.maxSecondarySubcategories;
+    if (Object.keys(data).length === 1) {
+      throw new BadRequestException('At least one setting is required.');
     }
     const row = await this.prisma.platformSettings.upsert({
       where: { key: PLATFORM_SETTINGS_KEY },
@@ -103,20 +81,24 @@ export class SettingsService {
         key: PLATFORM_SETTINGS_KEY,
         suspensionDurationDays: dto.suspensionDurationDays ?? DEFAULT_SUSPENSION_DURATION_DAYS,
         contactVisibilityDays: dto.contactVisibilityDays ?? DEFAULT_CONTACT_VISIBILITY_DAYS,
-        maxPrimarySubcategories:
-          dto.maxPrimarySubcategories ?? DEFAULT_MAX_PRIMARY_SUBCATEGORIES,
-        maxSecondarySubcategories:
-          dto.maxSecondarySubcategories ?? DEFAULT_MAX_SECONDARY_SUBCATEGORIES,
-        updatedBy: dto.adminId,
+        maxPrimarySubcategories: dto.maxPrimarySubcategories ?? DEFAULT_MAX_PRIMARY_SUBCATEGORIES,
+        maxSecondarySubcategories: dto.maxSecondarySubcategories ?? DEFAULT_MAX_SECONDARY_SUBCATEGORIES,
+        ...(dto.welcomeCoins !== undefined ? { welcomeCoins: dto.welcomeCoins } : {}),
+        ...(dto.maxBidsPerJob !== undefined ? { maxBidsPerJob: dto.maxBidsPerJob } : {}),
+        ...(dto.jobExpiryDays !== undefined ? { jobExpiryDays: dto.jobExpiryDays } : {}),
+        ...(dto.leadFeeTiers ? { leadFeeTiers: dto.leadFeeTiers } : {}),
+        ...(dto.coinPacks ? { coinPacks: dto.coinPacks } : {}),
+        updatedBy: adminId,
       },
     });
     return toPlatformSettingsEntity(row, DEFAULTS);
   }
 
-  // A duration must be a positive safe integer, with no upper cap.
-  // Anything else — empty, zero, negative, decimal, non-numeric,
-  // unsafe — is a 400. `undefined` means "not supplied" and is
-  // allowed here; the caller checks that at least one key came in.
+  /** Coin prices, packs and bid rules: readable by every signed-in user. */
+  async getEconomy(): Promise<CoinEconomyEntity> {
+    return toCoinEconomyEntity(await this.getSettings());
+  }
+
   private assertValidDuration(value: unknown, field: string): void {
     if (value === undefined) {
       return;

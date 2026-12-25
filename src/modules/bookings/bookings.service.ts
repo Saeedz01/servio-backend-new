@@ -15,12 +15,15 @@ import {
 import { ServioGateway } from '../../realtime/servio.gateway.js';
 import { SettingsService } from '../settings/settings.service.js';
 import { SuspensionService } from '../users/suspension.service.js';
+import { WalletsService } from '../wallets/wallets.service.js';
+import { leadFeeFor } from '../wallets/pricing.js';
+import { maskContacts } from '../../common/contact-screening.js';
+import type { AuthUser } from '../../common/auth/auth-user.js';
 import type { CreateBookingDto } from './dto/create-booking.dto.js';
 import type { GetBookingQuery, ListBookingsQuery } from './dto/list-bookings.dto.js';
 import type { UpdateBookingDto } from './dto/update-booking.dto.js';
 import type { BookingActionDto } from './dto/booking-action.dto.js';
 import {
-  BOOKING_UNLOCK_TOKEN_COST,
   toBookingEntity,
   type BookingEntity,
 } from './entities/booking.entity.js';
@@ -63,15 +66,14 @@ export class BookingsService {
     @Optional() private readonly gateway?: ServioGateway,
     @Optional() suspension?: SuspensionService,
     @Optional() settings?: SettingsService,
+    @Optional() wallets?: WalletsService,
   ) {
-    // Optional so unit tests can construct the service with only
-    // the Prisma mock; in the app the module always provides the
-    // shared SuspensionService and SettingsService. The fallbacks
-    // use the same Prisma client, so the strike logic and the
-    // settings read are still the single shared ones.
     this.settings = settings ?? new SettingsService(prisma);
     this.suspension = suspension ?? new SuspensionService(prisma, this.settings);
+    this.wallets = wallets ?? new WalletsService(prisma, this.settings);
   }
+
+  private readonly wallets: WalletsService;
 
   async create(dto: CreateBookingDto): Promise<BookingEntity> {
     // Real location required (DTO enforces it too; direct
@@ -138,8 +140,21 @@ export class BookingsService {
       }
     }
 
+    // The fee the provider pays to accept, fixed now from the budget.
+    const category = await this.prisma.serviceCategory.findUnique({
+      where: { id: dto.categoryId ?? service.categoryId },
+      select: { leadFeeCoins: true },
+    });
+    const { leadFeeTiers } = await this.settings.getSettings();
+    const leadFeeCoins = leadFeeFor({
+      budgetMax: dto.budgetMax,
+      categoryFee: category?.leadFeeCoins,
+      tiers: leadFeeTiers,
+    });
     const row = await this.prisma.booking.create({
       data: {
+        budgetMax: dto.budgetMax ?? null,
+        leadFeeCoins,
         seekerId: dto.seekerId,
         serviceId: dto.serviceId,
         ...(dto.categoryId ? { categoryId: dto.categoryId } : {}),
@@ -147,7 +162,7 @@ export class BookingsService {
         lat: dto.lat,
         lng: dto.lng,
         locationName: dto.locationName?.trim() ?? '',
-        note: dto.note ?? '',
+        note: maskContacts(dto.note ?? ''),
         neededAt: dto.neededAt,
         status: 'PENDING',
       },
@@ -164,7 +179,12 @@ export class BookingsService {
   }
 
   async findAll(query: ListBookingsQuery): Promise<BookingEntity[]> {
+    if (!query.seekerId && !query.providerId && !query.asAdmin) {
+      throw new ForbiddenException('Missing caller identity.');
+    }
     const rows = await this.prisma.booking.findMany({
+      take: query.limit,
+      skip: query.offset,
       where: {
         seekerId: query.seekerId,
         serviceId: query.serviceId,
@@ -182,23 +202,33 @@ export class BookingsService {
     );
   }
 
-  async findOne(id: string, identity?: GetBookingQuery): Promise<BookingEntity> {
+  async findOne(id: string, identity?: GetBookingQuery, actor?: AuthUser): Promise<BookingEntity> {
     const row = await this.prisma.booking.findUnique({ where: { id }, include: bookingInclude });
     if (!row) throw new NotFoundException(`Booking "${id}" was not found.`);
+    if (actor && actor.role !== 'admin' && row.seekerId !== actor.id && row.service.providerId !== actor.providerId) {
+      throw new NotFoundException(`Booking "${id}" was not found.`);
+    }
     return toBookingEntity(row, identity);
   }
 
-  async update(id: string, dto: UpdateBookingDto): Promise<BookingEntity> {
+  // The seeker edits their own request while it is still pending.
+  // Status never changes here: accept / decline / cancel / complete
+  // have their own routes (a status field here once let a caller
+  // accept a booking without paying).
+  async update(id: string, dto: UpdateBookingDto, actor: AuthUser): Promise<BookingEntity> {
     if (!isValidOptionalCoordinatePair(dto.lat, dto.lng)) {
       throw new BadRequestException(REAL_COORDINATES_MESSAGE);
     }
-    await this.findOne(id);
+    const existing = await this.prisma.booking.findUnique({ where: { id } });
+    if (!existing || (existing.seekerId !== actor.id && actor.role !== 'admin')) {
+      throw new NotFoundException(`Booking "${id}" was not found.`);
+    }
+    if (existing.status !== 'PENDING') throw new ConflictException('Only a pending request can be edited.');
     const row = await this.prisma.booking.update({
       where: { id },
       data: {
-        status: dto.status,
         address: dto.address,
-        note: dto.note,
+        note: dto.note === undefined ? undefined : maskContacts(dto.note),
         lat: dto.lat,
         lng: dto.lng,
         locationName: dto.locationName?.trim(),
@@ -206,13 +236,35 @@ export class BookingsService {
       },
       include: bookingInclude,
     });
-    // No caller identity on this path, so phones stay masked;
-    // parties re-read with ?seekerId=/?providerId= to unmask.
-    return toBookingEntity(row);
+    return toBookingEntity(row, { seekerId: row.seekerId });
   }
 
-  async cancel(id: string): Promise<BookingEntity> {
-    return this.update(id, { status: 'CANCELLED' });
+  /** Seeker cancels a pending or accepted request. A paid accept fee is not refunded. */
+  async cancel(id: string, actor: AuthUser): Promise<BookingEntity> {
+    return this.transition(id, actor, ['PENDING', 'ACCEPTED'], 'CANCELLED');
+  }
+
+  /** Seeker marks the work done (enables a review). */
+  async complete(id: string, actor: AuthUser): Promise<BookingEntity> {
+    return this.transition(id, actor, ['ACCEPTED'], 'COMPLETED');
+  }
+
+  private async transition(
+    id: string,
+    actor: AuthUser,
+    from: ('PENDING' | 'ACCEPTED')[],
+    to: 'CANCELLED' | 'COMPLETED',
+  ): Promise<BookingEntity> {
+    const existing = await this.prisma.booking.findUnique({ where: { id } });
+    if (!existing || (existing.seekerId !== actor.id && actor.role !== 'admin')) {
+      throw new NotFoundException(`Booking "${id}" was not found.`);
+    }
+    const changed = await this.prisma.booking.updateMany({ where: { id, status: { in: from } }, data: { status: to } });
+    if (changed.count !== 1) {
+      throw new ConflictException(`This booking cannot be ${to === 'CANCELLED' ? 'cancelled' : 'completed'} now.`);
+    }
+    const row = await this.prisma.booking.findUniqueOrThrow({ where: { id }, include: bookingInclude });
+    return toBookingEntity(row, { seekerId: row.seekerId });
   }
 
   // Accept a pending booking: spend 1 token, unlock the contacts, and
@@ -236,23 +288,25 @@ export class BookingsService {
     if (existing.status !== 'PENDING') {
       throw new ConflictException('Only a pending booking can be accepted.');
     }
+    const fee =
+      existing.leadFeeCoins > 0
+        ? existing.leadFeeCoins
+        : leadFeeFor({ tiers: (await this.settings.getSettings()).leadFeeTiers });
     const updated = await this.prisma.$transaction(async (tx) => {
-      const spent = await tx.providerTokenWallet.updateMany({
-        where: { providerId: dto.providerId, balance: { gte: BOOKING_UNLOCK_TOKEN_COST } },
-        data: { balance: { decrement: BOOKING_UNLOCK_TOKEN_COST } },
+      // Only one accept can win: the status flips under a condition.
+      const claimed = await tx.booking.updateMany({ where: { id, status: 'PENDING' }, data: { status: 'ACCEPTED' } });
+      if (claimed.count !== 1) throw new ConflictException('Only a pending booking can be accepted.');
+      await this.wallets.charge(tx, dto.providerId, fee, 'LEAD_FEE', {
+        bookingId: id,
+        note: 'Accepted a direct request',
       });
-      if (spent.count < 1) {
-        throw new BadRequestException(
-          `Insufficient coins. Accepting a booking costs ${BOOKING_UNLOCK_TOKEN_COST} token.`,
-        );
-      }
       const settings = await this.settings.getSettings(tx);
       const contactExpiresAt = new Date(
         Date.now() + settings.contactVisibilityDays * 24 * 60 * 60 * 1000,
       );
       const accepted = await tx.booking.update({
         where: { id },
-        data: { status: 'ACCEPTED', contactUnlocked: true, contactExpiresAt },
+        data: { status: 'ACCEPTED', contactUnlocked: true, contactExpiresAt, leadFeeCoins: fee },
         include: bookingInclude,
       });
       await tx.conversation.create({

@@ -5,6 +5,14 @@ export interface ProviderAvailability {
   hours?: string;
 }
 
+export interface WorkAreaEntity {
+  id: string;
+  name: string;
+  lat: number;
+  lng: number;
+  radiusKm: number;
+}
+
 export interface ProviderListingEntity {
   about: string;
   photos: string[];
@@ -13,6 +21,9 @@ export interface ProviderListingEntity {
   lng: number;
   locationName: string;
   visitCharges: number;
+  travelRadiusKm: number;
+  /** Other cities or towns the provider travels to for work. */
+  workAreas: WorkAreaEntity[];
   priceMin: number;
   priceMax: number;
   availability: ProviderAvailability;
@@ -62,7 +73,7 @@ function asAvailability(value: Prisma.JsonValue): ProviderAvailability {
   return { ...(days ? { days } : {}), ...(hours ? { hours } : {}) };
 }
 
-function toProviderListing(provider: Provider): ProviderListingEntity {
+function toProviderListing(provider: Provider & { workAreas?: WorkAreaEntity[] }): ProviderListingEntity {
   return {
     about: provider.about ?? '',
     photos: [...(provider.photos ?? [])],
@@ -71,6 +82,8 @@ function toProviderListing(provider: Provider): ProviderListingEntity {
     lng: provider.lng ?? 0,
     locationName: provider.locationName ?? '',
     visitCharges: provider.visitCharges ?? 0,
+    travelRadiusKm: provider.travelRadiusKm ?? 15,
+    workAreas: (provider.workAreas ?? []).map((a) => ({ id: a.id, name: a.name, lat: a.lat, lng: a.lng, radiusKm: a.radiusKm })),
     priceMin: provider.priceMin ?? 0,
     priceMax: provider.priceMax ?? 0,
     availability: asAvailability(provider.availability as Prisma.JsonValue),

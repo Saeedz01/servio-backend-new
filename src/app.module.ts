@@ -1,5 +1,14 @@
 import { Module } from '@nestjs/common';
+import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
+import { AuthenticationModule } from '@nestjs/authentication';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { createObserveModule } from '@nestjs/observe';
+import { IdentityInterceptor } from './common/auth/identity.interceptor.js';
+import { AuthModule } from './modules/auth/auth.module.js';
+import { AiLayerModule } from './modules/ai/ai.module.js';
+import { PushModule } from './modules/push/push.module.js';
+import { MatchingModule } from './modules/matching/matching.module.js';
+import { ContactGuardModule } from './modules/contact-guard/contact-guard.module.js';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { PrismaModule } from './prisma/prisma.module.js';
@@ -26,6 +35,16 @@ const observeEnabled =
 
 export const { ObserveModule, ObserveInstrument } = createObserveModule();
 
+// Secrets must be set; a missing JWT secret is a startup error, never
+// a silent fallback.
+function requiredSecret(name: string): string {
+  const value = process.env[name]?.trim();
+  if (!value || value.length < 32) {
+    throw new Error(`${name} must be set to at least 32 characters (openssl rand -base64 48).`);
+  }
+  return value;
+}
+
 @Module({
   imports: [
     // Distributed tracing — only when real Observe keys are set (skip placeholders on Vercel).
@@ -39,6 +58,22 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
         ]
       : []),
     PrismaModule,
+    // Global guard: every route needs a valid access token unless it
+    // is marked @Public(). Tokens are short-lived; the app refreshes
+    // them with the rotating refresh token (stored in Postgres).
+    AuthenticationModule.forRoot({
+      accessToken: {
+        key: requiredSecret('JWT_SECRET'),
+        issuer: 'servio-api',
+        audience: 'servio-app',
+        ttl: '15m',
+      },
+      refreshToken: { ttl: '30d', absoluteTtl: '90d' },
+    }),
+    // Per-IP request budget for every route (credential routes use a
+    // tighter @Throttle of their own).
+    ThrottlerModule.forRoot({ throttlers: [{ ttl: 60_000, limit: 300 }] }),
+    AuthModule,
     RealtimeModule,
     UsersModule,
     ServicesModule,
@@ -51,8 +86,16 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     SettingsModule,
     ProviderServicesModule,
     AdminModule,
+    ContactGuardModule,
+    PushModule,
+    MatchingModule,
+    AiLayerModule,
   ],
   controllers: [AppController],
-  providers: [AppService],
+  providers: [
+    AppService,
+    { provide: APP_GUARD, useClass: ThrottlerGuard },
+    { provide: APP_INTERCEPTOR, useClass: IdentityInterceptor },
+  ],
 })
 export class AppModule {}

@@ -27,6 +27,8 @@ async function bootstrap() {
   // compressed JPEGs without opening the door to unbounded payloads.
   app.useBodyParser('json', { limit: '10mb' });
   app.useBodyParser('urlencoded', { limit: '10mb', extended: true });
+  // Voice recordings for /speech/transcribe arrive as raw audio bytes.
+  app.useBodyParser('raw', { type: ['audio/*', 'video/webm'], limit: '8mb' });
   // Validates every @Body({ schema }) / @Query({ schema }) against its
   // Zod schema. Invalid bodies get a 400 with readable messages.
   app.useGlobalPipes(new StandardSchemaValidationPipe());

@@ -86,7 +86,9 @@ describe('location_name flow and signup without an area', () => {
         update: vi.fn(),
       },
       serviceCategory: {
-        findUnique: vi.fn().mockResolvedValue({ id: 'cat-1' }),
+        findUnique: vi
+          .fn()
+          .mockResolvedValue({ id: 'cat-1', isActive: true, leadFeeCoins: 0 }),
       },
       job: {
         create: vi
