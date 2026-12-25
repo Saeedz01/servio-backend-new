@@ -118,24 +118,29 @@ export class ProviderServicesService {
   ): Promise<ServiceProfileEntity> {
     const assignments = dto.assignments;
     this.assertAssignmentShape(assignments);
+    // Reads/validation BEFORE the interactive transaction: on
+    // Vercel serverless + Neon each query is a round trip, and
+    // doing them inside the default 5s transaction window
+    // expired it mid-write (P2028, live 25 Dec 2026). Only
+    // writes stay inside, with a wider window as backstop.
+    const provider = await this.prisma.provider.findUnique({ where: { id: providerId } });
+    if (!provider) {
+      throw new NotFoundException(`Provider "${providerId}" was not found.`);
+    }
+    await this.assertAssignmentsExist(this.client(), assignments);
+    const settings = await this.settings.getSettings(this.client());
+    this.assertSubcategoryLimits(assignments, settings);
+    const existing = await this.prisma.providerService.findMany({
+      where: { providerId },
+      orderBy: { createdAt: 'asc' },
+    });
+    const oldPrimary = existing.find((row) => row.isPrimary);
+    const services = await this.prisma.service.findMany({
+      where: { providerId },
+      select: { id: true, categoryId: true, providerServiceId: true },
+    });
     try {
       await this.prisma.$transaction(async (tx) => {
-        const provider = await tx.provider.findUnique({ where: { id: providerId } });
-        if (!provider) {
-          throw new NotFoundException(`Provider "${providerId}" was not found.`);
-        }
-        await this.assertAssignmentsExist(tx, assignments);
-        const settings = await this.settings.getSettings(tx);
-        this.assertSubcategoryLimits(assignments, settings);
-        const existing = await tx.providerService.findMany({
-          where: { providerId },
-          orderBy: { createdAt: 'asc' },
-        });
-        const oldPrimary = existing.find((row) => row.isPrimary);
-        const services = await tx.service.findMany({
-          where: { providerId },
-          select: { id: true, categoryId: true, providerServiceId: true },
-        });
         const linkedRowIds = new Set(
           services
             .map((service) => service.providerServiceId)
@@ -207,7 +212,7 @@ export class ProviderServicesService {
         if (newPrimary) {
           await this.syncPrimaryBookableService(tx, newPrimary);
         }
-      });
+      }, { maxWait: 10000, timeout: 20000 });
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         throw new ConflictException(
@@ -241,31 +246,33 @@ export class ProviderServicesService {
         'The primary category cannot be demoted directly. Promote another category to primary instead.',
       );
     }
+    // Validation reads before the transaction (P2028 guard,
+    // same as replaceServiceProfile above).
+    if (dto.subcategoryIds !== undefined) {
+      await this.assertAssignmentsExist(this.client(), [
+        {
+          categoryId: row.categoryId,
+          subcategoryIds: dto.subcategoryIds,
+          isPrimary: false,
+        },
+      ]);
+    }
+    const settings = await this.settings.getSettings(this.client());
+    const effectiveIsPrimary = dto.isPrimary ?? row.isPrimary;
+    const effectiveIds = dto.subcategoryIds ?? row.subcategoryIds;
+    const limit = effectiveIsPrimary
+      ? settings.maxPrimarySubcategories
+      : settings.maxSecondarySubcategories;
+    if (effectiveIds.length > limit) {
+      throw new BadRequestException(
+        effectiveIsPrimary
+          ? `The primary category can have at most ${limit} subcategories.`
+          : `Each secondary category can have at most ${limit} subcategories.`,
+      );
+    }
     let updated: ProviderService;
     try {
       updated = await this.prisma.$transaction(async (tx) => {
-        if (dto.subcategoryIds !== undefined) {
-          await this.assertAssignmentsExist(tx, [
-            {
-              categoryId: row.categoryId,
-              subcategoryIds: dto.subcategoryIds,
-              isPrimary: false,
-            },
-          ]);
-        }
-        const settings = await this.settings.getSettings(tx);
-        const effectiveIsPrimary = dto.isPrimary ?? row.isPrimary;
-        const effectiveIds = dto.subcategoryIds ?? row.subcategoryIds;
-        const limit = effectiveIsPrimary
-          ? settings.maxPrimarySubcategories
-          : settings.maxSecondarySubcategories;
-        if (effectiveIds.length > limit) {
-          throw new BadRequestException(
-            effectiveIsPrimary
-              ? `The primary category can have at most ${limit} subcategories.`
-              : `Each secondary category can have at most ${limit} subcategories.`,
-          );
-        }
         if (dto.isPrimary === true && !row.isPrimary) {
           await tx.providerService.updateMany({
             where: { providerId: row.providerId, isPrimary: true },
@@ -286,7 +293,7 @@ export class ProviderServicesService {
           await this.syncPrimaryBookableService(tx, updatedRow);
         }
         return updatedRow;
-      });
+      }, { maxWait: 10000, timeout: 20000 });
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         throw new ConflictException(
