@@ -10,6 +10,7 @@ import { KnowledgeService } from './knowledge/knowledge.service.js';
 import { LearningService } from './learning/learning.service.js';
 import { SpeechController } from './speech/speech.controller.js';
 import { SpeechService } from './speech/speech.service.js';
+import { TextImproveService } from './text-improve/text-improve.service.js';
 import { AiBudgetService } from './usage/ai-budget.service.js';
 
 // The AI layer: hearing (speech-to-text), understanding (the
@@ -51,6 +52,7 @@ const setups = buildModelSetups();
     KnowledgeService,
     JobUnderstandingService,
     LearningService,
+    TextImproveService,
     AiAdminService,
     SpeechService,
   ],

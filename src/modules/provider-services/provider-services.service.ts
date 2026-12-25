@@ -523,7 +523,7 @@ export class ProviderServicesService {
       lat: provider.lat ?? 0,
       lng: provider.lng ?? 0,
       locationName: provider.locationName ?? '',
-      radiusKm: 10,
+      radiusKm: provider.travelRadiusKm ?? 15,
       // Bookable row keeps a single amount — use the range floor.
       priceAmount: provider.priceMin ?? 0,
       availability,

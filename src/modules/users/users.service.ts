@@ -127,6 +127,7 @@ export class UsersService {
                           lng: listing.lng ?? 0,
                           locationName: listing.locationName?.trim() ?? '',
                           visitCharges: listing.visitCharges ?? 0,
+                          ...(listing.travelRadiusKm ? { travelRadiusKm: listing.travelRadiusKm } : {}),
                           priceMin: listing.priceMin ?? 0,
                           priceMax: listing.priceMax ?? 0,
                           availability: (listing.availability ?? {}) as object,
@@ -174,6 +175,7 @@ export class UsersService {
                 lng: listing.lng ?? 0,
                 locationName: listing.locationName?.trim() ?? '',
                 visitCharges: listing.visitCharges ?? 0,
+                ...(listing.travelRadiusKm ? { travelRadiusKm: listing.travelRadiusKm } : {}),
                 priceMin: listing.priceMin ?? 0,
                 priceMax: listing.priceMax ?? 0,
                 availability: (listing.availability ?? {}) as object,
@@ -377,6 +379,9 @@ export class UsersService {
                 : {}),
               ...(providerListing?.visitCharges !== undefined
                 ? { visitCharges: providerListing.visitCharges }
+                : {}),
+              ...(providerListing?.travelRadiusKm !== undefined
+                ? { travelRadiusKm: providerListing.travelRadiusKm }
                 : {}),
               ...(providerListing?.priceMin !== undefined
                 ? { priceMin: providerListing.priceMin }

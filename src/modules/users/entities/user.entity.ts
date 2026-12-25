@@ -13,6 +13,7 @@ export interface ProviderListingEntity {
   lng: number;
   locationName: string;
   visitCharges: number;
+  travelRadiusKm: number;
   priceMin: number;
   priceMax: number;
   availability: ProviderAvailability;
@@ -71,6 +72,7 @@ function toProviderListing(provider: Provider): ProviderListingEntity {
     lng: provider.lng ?? 0,
     locationName: provider.locationName ?? '',
     visitCharges: provider.visitCharges ?? 0,
+    travelRadiusKm: provider.travelRadiusKm ?? 15,
     priceMin: provider.priceMin ?? 0,
     priceMax: provider.priceMax ?? 0,
     availability: asAvailability(provider.availability as Prisma.JsonValue),

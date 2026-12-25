@@ -47,6 +47,9 @@ export const providerListingSchema = z
     lng: z.coerce.number().min(-180).max(180).optional(),
     locationName: locationNameSchema,
     visitCharges: z.coerce.number().min(0).optional(),
+    // How far the provider travels for work: jobs, offers and alerts
+    // stay inside it.
+    travelRadiusKm: z.coerce.number().int().min(1).max(30).optional(),
     priceMin: z.coerce.number().min(0).optional(),
     priceMax: z.coerce.number().min(0).optional(),
     availability: z
