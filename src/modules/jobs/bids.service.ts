@@ -78,24 +78,43 @@ export class BidsService {
     const offered = await this.offeredCategories(dto.providerId);
     const { maxBidsPerJob } = await this.settings.getSettings();
 
-    const { bid, balance, seekerId, jobTitle } = await this.prisma.$transaction(async (tx) => {
+    // Validation reads BEFORE the transaction: on Neon serverless each
+    // query round-trip is slow, and doing them inside the interactive
+    // transaction blew Prisma's default 5s window (P2028 -> 500 on
+    // POST /bids, same failure service-profile had). The transaction
+    // below only re-checks the race-sensitive bits under the job row
+    // lock (job still open, no duplicate, cap) and writes.
+    const jobBefore = await this.prisma.job.findUnique({ where: { id: dto.jobId } });
+    if (!jobBefore) throw new NotFoundException('Job not found.');
+    if (jobBefore.status !== 'PENDING' || (jobBefore.expiresAt && jobBefore.expiresAt <= new Date())) {
+      throw new ConflictException({ message: 'This job is no longer taking offers.', code: 'JOB_CLOSED' });
+    }
+    if (jobBefore.seekerId === provider.user.id) throw new ForbiddenException('You cannot bid on your own job.');
+    if (!offered.includes(jobBefore.categoryId)) {
+      throw new ForbiddenException({ message: 'This job is not in a category you offer.', code: 'CATEGORY_NOT_OFFERED' });
+    }
+    // Home or any work area (another city) the provider travels to.
+    const areas = await this.prisma.providerArea.findMany({ where: { providerId: provider.id } });
+    if (!MatchingService.reach(basesOf(provider, areas), jobBefore).inReach) {
+      throw new ForbiddenException({ message: 'This job is farther than you travel for work.', code: 'OUT_OF_AREA' });
+    }
+    const existingBefore = await this.prisma.bid.findUnique({
+      where: { providerId_jobId: { providerId: dto.providerId, jobId: dto.jobId } },
+      select: { id: true },
+    });
+    if (existingBefore) throw new ConflictException({ message: 'You already made an offer on this job.', code: 'ALREADY_BID' });
+
+    const { bid, balance, seekerId, jobTitle } = await this.prisma.$transaction(
+      async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "jobs" WHERE "id" = ${dto.jobId}::uuid FOR UPDATE`;
       const job = await tx.job.findUnique({ where: { id: dto.jobId } });
       if (!job) throw new NotFoundException('Job not found.');
       if (job.status !== 'PENDING' || (job.expiresAt && job.expiresAt <= new Date())) {
         throw new ConflictException({ message: 'This job is no longer taking offers.', code: 'JOB_CLOSED' });
       }
-      if (job.seekerId === provider.user.id) throw new ForbiddenException('You cannot bid on your own job.');
-      if (!offered.includes(job.categoryId)) {
-        throw new ForbiddenException({ message: 'This job is not in a category you offer.', code: 'CATEGORY_NOT_OFFERED' });
-      }
-      // Home or any work area (another city) the provider travels to.
-      const areas = await tx.providerArea.findMany({ where: { providerId: provider.id } });
-      if (!MatchingService.reach(basesOf(provider, areas), job).inReach) {
-        throw new ForbiddenException({ message: 'This job is farther than you travel for work.', code: 'OUT_OF_AREA' });
-      }
       const existing = await tx.bid.findUnique({
         where: { providerId_jobId: { providerId: dto.providerId, jobId: dto.jobId } },
+        select: { id: true },
       });
       if (existing) throw new ConflictException({ message: 'You already made an offer on this job.', code: 'ALREADY_BID' });
       const live = await tx.bid.count({ where: { jobId: dto.jobId, status: { in: ['PENDING', 'ACCEPTED'] } } });
@@ -121,7 +140,10 @@ export class BidsService {
         note: 'Held for your offer: taken only if you are hired',
       });
       return { bid: created, balance: balanceAfter, seekerId: job.seekerId, jobTitle: job.title };
-    });
+      },
+      // Neon serverless round-trips: default 5s window is too tight.
+      { timeout: 20_000, maxWait: 10_000 },
+    );
     const entity = await this.toEntity(bid);
     this.gateway?.emitBidPlaced(seekerId, entity);
     if (this.push) {
@@ -231,7 +253,7 @@ export class BidsService {
       if (changed.count !== 1) throw new ConflictException('Only a pending offer can be withdrawn.');
       const bid = await tx.bid.findUniqueOrThrow({ where: { id } });
       await this.wallets.releaseBidFee(tx, bid, 'You took back your offer');
-    });
+    }, { timeout: 20_000, maxWait: 10_000 });
     const bid = await this.prisma.bid.findUniqueOrThrow({
       where: { id },
       include: { ...bidInclude, job: { select: { seekerId: true } } },
