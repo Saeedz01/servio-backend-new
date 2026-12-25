@@ -5,6 +5,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { chargeableLeadFee } from '../wallets/pricing.js';
 import { MatchingService } from '../matching/matching.service.js';
 import { offerMatches } from '../matching/offer-match.js';
 import { PushService } from '../push/push.service.js';
@@ -103,6 +104,8 @@ export class BidsService {
       if (live >= maxBidsPerJob) {
         throw new ConflictException({ message: 'This job already has enough offers.', code: 'BID_CAP_REACHED' });
       }
+      // Every offer holds coins: a job stored with no fee still costs the minimum.
+      const fee = chargeableLeadFee(job.leadFeeCoins);
       const created = await tx.bid.create({
         data: {
           providerId: dto.providerId,
@@ -110,18 +113,15 @@ export class BidsService {
           price: dto.price,
           note: maskContacts(dto.note ?? ''),
           visitFee: dto.visitFee ?? 0,
-          feeCoins: job.leadFeeCoins,
+          feeCoins: fee,
         },
         include: bidInclude,
       });
-      const balanceAfter =
-        job.leadFeeCoins > 0
-          ? await this.wallets.charge(tx, dto.providerId, job.leadFeeCoins, 'BID_HOLD', {
-              bidId: created.id,
-              jobId: job.id,
-              note: 'Held for your offer: taken only if you are hired',
-            })
-          : (await tx.providerTokenWallet.findUnique({ where: { providerId: dto.providerId } }))?.balance ?? 0;
+      const balanceAfter = await this.wallets.charge(tx, dto.providerId, fee, 'BID_HOLD', {
+        bidId: created.id,
+        jobId: job.id,
+        note: 'Held for your offer: taken only if you are hired',
+      });
       return { bid: created, balance: balanceAfter, seekerId: job.seekerId, jobTitle: job.title };
     });
     const entity = await this.toEntity(bid);

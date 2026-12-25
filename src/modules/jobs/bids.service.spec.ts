@@ -249,13 +249,12 @@ describe('BidsService', () => {
       expect(gateway.emitBidPlaced).not.toHaveBeenCalled();
     });
 
-    it('a free job charges nothing and reports the current balance', async () => {
+    it('a job stored with no fee still holds the minimum (no free offers)', async () => {
       const { prisma, wallets, service } = setup();
       prisma.job.findUnique.mockResolvedValueOnce(jobRow({ leadFeeCoins: 0 }));
-      prisma.providerTokenWallet.findUnique.mockResolvedValueOnce({ balance: 42 });
-      const created = await service.create(dto);
-      expect(wallets.charge).not.toHaveBeenCalled();
-      expect(created.walletBalance).toBe(42);
+      await service.create(dto);
+      expect(wallets.charge).toHaveBeenCalledWith(expect.anything(), 'provider-1', 10, 'BID_HOLD', expect.anything());
+      expect(prisma.bid.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ feeCoins: 10 }) }));
     });
   });
 

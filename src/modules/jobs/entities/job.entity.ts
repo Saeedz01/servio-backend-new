@@ -1,3 +1,4 @@
+import { chargeableLeadFee } from '../../wallets/pricing.js';
 import type { Job, JobSource, JobStatus, JobUrgency, TimeSlot } from '@prisma/client';
 
 export const MASKED_PHONE = 'masked';
@@ -85,7 +86,7 @@ export function toJobEntity(job: JobRow, extras: JobViewExtras = {}): JobEntity 
     preferredDate: job.preferredDate,
     timeSlot: job.timeSlot,
     source: job.source,
-    leadFeeCoins: job.leadFeeCoins,
+    leadFeeCoins: chargeableLeadFee(job.leadFeeCoins),
     expiresAt: job.expiresAt,
     status: job.status,
     requestedAt: job.requestedAt,

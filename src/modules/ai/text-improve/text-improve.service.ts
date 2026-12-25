@@ -24,7 +24,7 @@ export interface ImproveResult {
 }
 
 const answerSchema = z.strictObject({ text: z.string() });
-const LIMITS: Record<ImproveKind, number> = { about: 1000, note: 500 };
+const LIMITS: Record<ImproveKind, number> = { about: 1000, note: 1000 };
 
 // "Behtar karein": the person's own words, polished. The rewrite is
 // checked (same script, no new numbers, no contacts, length) before

@@ -90,6 +90,12 @@ export function leadFeeFor({ budgetMin, budgetMax, categoryFee, tiers }: LeadFee
   return Math.max(MIN_LEAD_FEE_COINS, Math.round(coins));
 }
 
+/** The fee actually charged for a job: never below the minimum, even
+ *  for a job stored with less (older rows, or a bad admin setting). */
+export function chargeableLeadFee(stored: number | null | undefined): number {
+  return Math.max(MIN_LEAD_FEE_COINS, Math.round(stored ?? 0));
+}
+
 /** Rounded PKR value of one coin in the cheapest-per-coin pack, for display. */
 export function cheapestCoinPricePkr(packs: CoinPack[]): number {
   const perCoin = packs.map((p) => p.pricePkr / (p.coins + p.bonusCoins));
