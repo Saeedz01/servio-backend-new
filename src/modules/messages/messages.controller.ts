@@ -11,7 +11,7 @@ import {
   Query,
   StreamableFile,
 } from '@nestjs/common';
-import { Throttle } from '@nestjs/throttler';
+import { Throttle } from '../../common/rate-limit.js';
 import { CurrentUser } from '@nestjs/authentication';
 import { z } from 'zod';
 import type { AuthUser } from '../../common/auth/auth-user.js';

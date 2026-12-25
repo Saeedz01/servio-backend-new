@@ -1,9 +1,9 @@
 import { Module } from '@nestjs/common';
 import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { AuthenticationModule } from '@nestjs/authentication';
-import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { createObserveModule } from '@nestjs/observe';
 import { IdentityInterceptor } from './common/auth/identity.interceptor.js';
+import { RateLimitGuard } from './common/rate-limit.js';
 import { AuthModule } from './modules/auth/auth.module.js';
 import { AiLayerModule } from './modules/ai/ai.module.js';
 import { PushModule } from './modules/push/push.module.js';
@@ -70,9 +70,6 @@ function requiredSecret(name: string): string {
       },
       refreshToken: { ttl: '30d', absoluteTtl: '90d' },
     }),
-    // Per-IP request budget for every route (credential routes use a
-    // tighter @Throttle of their own).
-    ThrottlerModule.forRoot({ throttlers: [{ ttl: 60_000, limit: 300 }] }),
     AuthModule,
     RealtimeModule,
     UsersModule,
@@ -94,7 +91,9 @@ function requiredSecret(name: string): string {
   controllers: [AppController],
   providers: [
     AppService,
-    { provide: APP_GUARD, useClass: ThrottlerGuard },
+    // Per-IP request budget for every route: 300/minute by default,
+    // tighter where a route declares @Throttle (see common/rate-limit.ts).
+    { provide: APP_GUARD, useClass: RateLimitGuard },
     { provide: APP_INTERCEPTOR, useClass: IdentityInterceptor },
   ],
 })

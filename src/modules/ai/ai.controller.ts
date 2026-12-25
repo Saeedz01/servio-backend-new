@@ -1,6 +1,6 @@
 import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post } from '@nestjs/common';
 import { CurrentUser } from '@nestjs/authentication';
-import { Throttle } from '@nestjs/throttler';
+import { Throttle } from '../../common/rate-limit.js';
 import { z } from 'zod';
 import type { AuthUser } from '../../common/auth/auth-user.js';
 import { RequireRole } from '../../common/auth/identity.decorator.js';
