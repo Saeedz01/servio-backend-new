@@ -1,3 +1,4 @@
+import { MAX_TRAVEL_KM } from '../../matching/geo.js';
 import { z } from 'zod';
 import {
   REAL_COORDINATES_MESSAGE,
@@ -49,7 +50,7 @@ export const providerListingSchema = z
     visitCharges: z.coerce.number().min(0).optional(),
     // How far the provider travels for work: jobs, offers and alerts
     // stay inside it.
-    travelRadiusKm: z.coerce.number().int().min(1).max(30).optional(),
+    travelRadiusKm: z.coerce.number().int().min(1).max(MAX_TRAVEL_KM, `At most ${MAX_TRAVEL_KM} km.`).optional(),
     priceMin: z.coerce.number().min(0).optional(),
     priceMax: z.coerce.number().min(0).optional(),
     availability: z

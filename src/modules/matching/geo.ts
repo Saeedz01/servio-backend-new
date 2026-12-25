@@ -1,3 +1,6 @@
+/** The farthest a provider may choose to travel for work (km). */
+export const MAX_TRAVEL_KM = 50;
+
 // Distance helpers for matching jobs and providers. Plain math, no
 // database: callers pre-filter rows with boundingBox() and then check
 // the exact distance with haversineKm().

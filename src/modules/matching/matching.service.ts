@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { isRealCoordinatePair } from '../../common/field-schemas.js';
-import { boundingBox, haversineKm, roundKm } from './geo.js';
+import { MAX_TRAVEL_KM, boundingBox, haversineKm, roundKm } from './geo.js';
 
 // Which providers a job reaches, and whether a provider reaches a job.
 // A provider reaches a job when they offer its category, their account
@@ -10,7 +10,7 @@ import { boundingBox, haversineKm, roundKm } from './geo.js';
 // categories (shown, never alerted), until they set one.
 
 /** The widest travel radius anyone can choose (km). */
-export const MAX_TRAVEL_KM = 30;
+export { MAX_TRAVEL_KM };
 /** A little slack so a pin on the border does not flip in and out. */
 const EDGE_KM = 1;
 
