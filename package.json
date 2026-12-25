@@ -7,7 +7,7 @@
   "license": "UNLICENSED",
   "type": "module",
   "engines": {
-    "node": ">=20 <=22"
+    "node": "24.x"
   },
   "pnpm": {
     "onlyBuiltDependencies": [
